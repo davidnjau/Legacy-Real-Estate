@@ -1,7 +1,12 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Download, FileText, Printer, RefreshCw } from 'lucide-react';
+import {
+  PortalPagination,
+  PortalSectionBanner,
+  usePortalPagination,
+} from '../../../components/property-officer/PortalUI';
 
 type StatementSummary = {
   billed_rent: string;
@@ -59,6 +64,8 @@ type Statement = {
     tenant_name: string;
     balance: string;
     target_amount: string;
+    security_deposit_target: string;
+    utility_deposits?: { name: string; amount: string; utility_type: string }[];
   }[];
   trust_deposits_total: string;
   remittances: {
@@ -76,6 +83,11 @@ type Statement = {
 };
 
 type ApiError = { error?: string };
+
+const EMPTY_PROPERTY_STATEMENTS: PropertyStatement[] = [];
+const EMPTY_MAINTENANCE_ALLOCATIONS: MaintenanceCostAllocation[] = [];
+const EMPTY_TRUST_DEPOSITS: Statement['trust_deposits'] = [];
+const EMPTY_REMITTANCES: Statement['remittances'] = [];
 
 const currency = new Intl.NumberFormat('en-KE', {
   style: 'currency',
@@ -111,6 +123,7 @@ export default function LandlordStatementsPage() {
   const [statement, setStatement] = useState<Statement | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [remittanceStatus, setRemittanceStatus] = useState('all');
 
   const loadStatement = async (selectedMonth: string, selectedPropertyId: string) => {
     setLoading(true);
@@ -176,16 +189,31 @@ export default function LandlordStatementsPage() {
   const isAnnualYearValid = /^\d{4}$/.test(annualYear)
     && Number(annualYear) >= 1900
     && Number(annualYear) <= 9998;
+  const propertyRows = usePortalPagination(statement?.properties ?? EMPTY_PROPERTY_STATEMENTS, 10);
+  const maintenanceRows = usePortalPagination(
+    statement?.maintenance_cost_allocations ?? EMPTY_MAINTENANCE_ALLOCATIONS,
+    10,
+  );
+  const trustDepositRows = usePortalPagination(
+    statement?.trust_deposits ?? EMPTY_TRUST_DEPOSITS,
+    10,
+  );
+  const filteredRemittances = useMemo(
+    () => (statement?.remittances ?? EMPTY_REMITTANCES).filter(
+      (remittance) => remittanceStatus === 'all' || remittance.status === remittanceStatus,
+    ),
+    [remittanceStatus, statement?.remittances],
+  );
+  const remittanceRows = usePortalPagination(filteredRemittances, 10);
 
   return (
     <div className="space-y-6">
+      <PortalSectionBanner
+        eyebrow="Portfolio finances"
+        title="Statements & remittances"
+        description="Review billed rent, collections, arrears, trust deposits, expenses, taxes, and recorded payout status."
+      />
       <header className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold text-slate-900">Statements &amp; Remittances</h1>
-          <p className="mt-1 text-sm text-slate-500">
-            Review property income, trust deposits, statements, and recorded payout status.
-          </p>
-        </div>
         <div className="flex flex-wrap gap-2 print:hidden">
           {exportUrl && (
             <a
@@ -376,7 +404,7 @@ export default function LandlordStatementsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {statement.properties.map((property) => (
+                    {propertyRows.pageRecords.map((property) => (
                       <tr key={property.property_id}>
                         <th scope="row" className="px-5 py-4 text-left font-semibold text-slate-900">
                           {property.property}
@@ -392,6 +420,14 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
+            <PortalPagination
+              page={propertyRows.page}
+              pageCount={propertyRows.pageCount}
+              pageSize={propertyRows.pageSize}
+              total={statement.properties.length}
+              onPageChange={propertyRows.setPage}
+              onPageSizeChange={propertyRows.setPageSize}
+            />
           </section>
 
           <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
@@ -417,7 +453,7 @@ export default function LandlordStatementsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {statement.maintenance_cost_allocations.map((allocation) => (
+                    {maintenanceRows.pageRecords.map((allocation) => (
                       <tr key={allocation.id}>
                         <th scope="row" className="px-5 py-4 text-left font-semibold text-slate-900">
                           {allocation.property}
@@ -443,13 +479,21 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
+            <PortalPagination
+              page={maintenanceRows.page}
+              pageCount={maintenanceRows.pageCount}
+              pageSize={maintenanceRows.pageSize}
+              total={statement.maintenance_cost_allocations.length}
+              onPageChange={maintenanceRows.setPage}
+              onPageSizeChange={maintenanceRows.setPageSize}
+            />
           </section>
 
           <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="border-b border-slate-200 bg-slate-50 p-5">
               <h2 className="text-lg font-bold text-slate-900">Trust deposit balances</h2>
               <p className="mt-1 text-xs text-slate-500">
-                Current total tenancy deposit balances; the system does not split security and utility deposits.
+                Configured security and utility targets are shown separately from the account balance actually held.
               </p>
             </div>
             {statement.trust_deposits.length === 0 ? (
@@ -461,17 +505,31 @@ export default function LandlordStatementsPage() {
                     <tr>
                       <th scope="col" className="px-5 py-3">Property / unit</th>
                       <th scope="col" className="px-5 py-3">Tenant</th>
-                      <th scope="col" className="px-5 py-3">Target</th>
+                      <th scope="col" className="px-5 py-3">Security target</th>
+                      <th scope="col" className="px-5 py-3">Utility targets</th>
+                      <th scope="col" className="px-5 py-3">Total target</th>
                       <th scope="col" className="px-5 py-3">Balance held</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {statement.trust_deposits.map((deposit) => (
+                    {trustDepositRows.pageRecords.map((deposit) => (
                       <tr key={deposit.id}>
                         <th scope="row" className="px-5 py-4 text-left font-semibold text-slate-900">
                           {deposit.property} · {deposit.unit_code}
                         </th>
                         <td className="px-5 py-4">{deposit.tenant_name}</td>
+                        <td className="whitespace-nowrap px-5 py-4">{money(deposit.security_deposit_target)}</td>
+                        <td className="px-5 py-4">
+                          {(deposit.utility_deposits ?? []).length > 0 ? (
+                            <ul className="space-y-1">
+                              {(deposit.utility_deposits ?? []).map((utility, index) => (
+                                <li key={`${utility.utility_type}-${utility.name}-${index}`}>
+                                  {utility.name} · {money(utility.amount)}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : '—'}
+                        </td>
                         <td className="whitespace-nowrap px-5 py-4">{money(deposit.target_amount)}</td>
                         <td className="whitespace-nowrap px-5 py-4 font-semibold">{money(deposit.balance)}</td>
                       </tr>
@@ -480,6 +538,14 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
+            <PortalPagination
+              page={trustDepositRows.page}
+              pageCount={trustDepositRows.pageCount}
+              pageSize={trustDepositRows.pageSize}
+              total={statement.trust_deposits.length}
+              onPageChange={trustDepositRows.setPage}
+              onPageSizeChange={trustDepositRows.setPageSize}
+            />
           </section>
 
           <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
@@ -488,8 +554,17 @@ export default function LandlordStatementsPage() {
               <p className="mt-1 text-xs text-slate-500">
                 Latest revision for each overlapping remittance period. Remittances are portfolio-wide, even when a property filter is selected.
               </p>
+              <label className="mt-3 grid max-w-xs gap-1 text-xs font-medium text-slate-600">
+                Status
+                <select value={remittanceStatus} onChange={(event) => setRemittanceStatus(event.target.value)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                  <option value="all">All statuses</option>
+                  {Array.from(new Set(statement.remittances.map((remittance) => remittance.status))).sort().map((status) => (
+                    <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>
+                  ))}
+                </select>
+              </label>
             </div>
-            {statement.remittances.length === 0 ? (
+            {filteredRemittances.length === 0 ? (
               <p className="p-6 text-sm text-slate-500">No remittances have been prepared for this period.</p>
             ) : (
               <div className="overflow-x-auto">
@@ -504,7 +579,7 @@ export default function LandlordStatementsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {statement.remittances.map((remittance) => (
+                    {remittanceRows.pageRecords.map((remittance) => (
                       <tr key={remittance.id}>
                         <td className="whitespace-nowrap px-5 py-4">
                           {remittance.period_start} to {remittance.period_end}
@@ -526,6 +601,14 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
+            <PortalPagination
+              page={remittanceRows.page}
+              pageCount={remittanceRows.pageCount}
+              pageSize={remittanceRows.pageSize}
+              total={filteredRemittances.length}
+              onPageChange={remittanceRows.setPage}
+              onPageSizeChange={remittanceRows.setPageSize}
+            />
           </section>
         </>
       )}

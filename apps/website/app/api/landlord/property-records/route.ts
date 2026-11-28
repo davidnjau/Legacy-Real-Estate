@@ -2,7 +2,11 @@ import { djangoProxyFailure, forwardDjangoRequest } from '../../../../lib/django
 
 export async function GET(request: Request) {
   try {
-    return await forwardDjangoRequest(request, '/landlord/properties');
+    const query = new URL(request.url).searchParams.toString();
+    return await forwardDjangoRequest(
+      request,
+      `/landlord/properties${query ? `?${query}` : ''}`,
+    );
   } catch (error) {
     return djangoProxyFailure(error, 'Unable to load your property records.');
   }

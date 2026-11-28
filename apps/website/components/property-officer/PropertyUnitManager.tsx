@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { Building2, Plus, RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw } from 'lucide-react';
 import { usePropertyOfficerPortal } from './PortalShell';
 import { PortalLoading, PortalPagination, usePortalPagination } from './PortalUI';
+import { PropertyProfileCard, type PropertyProfile } from './PropertyPortfolioViews';
 
 type Branch = NonNullable<NonNullable<ReturnType<typeof usePropertyOfficerPortal>['agency']>['branches']>[number];
 
@@ -30,6 +31,7 @@ type PropertyRecord = {
   house_rules: unknown;
   default_handover_items: { name: string; quantity: number }[];
   unit_types?: UnitTypeRecord[];
+  caretakers?: { id: number; name: string; phone: string; email: string }[];
 };
 
 type UnitTypeRecord = {
@@ -128,6 +130,54 @@ function propertyRuleStatements(value: unknown): string[] {
   return Array.isArray(value.statements)
     ? value.statements.filter((statement): statement is string => typeof statement === 'string')
     : [];
+}
+
+function propertyProfile(
+  property: PropertyRecord,
+  branchName: string,
+  landlordName: string | null,
+  unitCount: number,
+): PropertyProfile {
+  return {
+    id: property.id,
+    name: property.name,
+    propertyType: property.property_type || '',
+    location: property.location || '',
+    address: property.address,
+    branchName,
+    landlordName,
+    unitCount,
+    expectedUnitCount: property.expected_unit_count,
+    rentDueDay: property.rent_due_day,
+    defaultUnitType: property.default_unit_type,
+    defaultRent: property.default_rent,
+    amenities: Array.isArray(property.amenities) ? property.amenities.map(String) : [],
+    houseRules: propertyRuleStatements(property.house_rules),
+    handoverItems: Array.isArray(property.default_handover_items)
+      ? property.default_handover_items.filter(
+        (item): item is { name: string; quantity: number } =>
+          typeof item.name === 'string' && typeof item.quantity === 'number',
+      )
+      : [],
+    caretakers: Array.isArray(property.caretakers) ? property.caretakers : [],
+    unitTypes: Array.isArray(property.unit_types)
+      ? property.unit_types.map((unitType) => ({
+        id: unitType.id,
+        name: unitType.name,
+        unitCount: unitType.unit_count,
+        monthlyRent: unitType.monthly_rent,
+        securityDeposit: unitType.security_deposit,
+        utilities: unitType.utilities.map((utility) => ({
+          name: utility.name,
+          utilityType: utility.utility_type,
+          billingMethod: utility.billing_method,
+          fixedAmount: utility.fixed_amount,
+          ratePerUnit: utility.rate_per_unit,
+          depositAmount: utility.deposit_amount,
+        })),
+      }))
+      : [],
+  };
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -521,65 +571,24 @@ export default function PropertyUnitManager({ mode }: { mode: 'properties' | 'un
             </section>
             {mode === 'properties' ? (
               propertyPagination.pageRecords.map((property) => (
-                <article key={property.id} data-portal-card className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-7">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h2 className="text-lg font-bold tracking-tight text-slate-900">{property.name}</h2>
-                        <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-emerald-900">{property.property_type}</span>
-                      </div>
-                      <p className="mt-2 text-sm text-slate-600">{property.location}</p>
-                      {property.address && <p className="mt-1 text-xs text-slate-500">{property.address}</p>}
-                    </div>
-                    <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[#edf4e9] text-emerald-800">
-                      <Building2 size={22} />
-                    </span>
-                  </div>
-                  <div className="mt-5 grid gap-2 border-y border-slate-100 py-4 text-xs sm:grid-cols-2">
-                    <span className="rounded-xl bg-slate-50 px-3 py-2.5"><span className="block text-[10px] font-bold uppercase tracking-wide text-slate-400">Branch</span><span className="mt-1 block font-semibold text-slate-700">{branchById.get(property.branch_id)?.name || 'Branch'}</span></span>
-                    <span className="rounded-xl bg-slate-50 px-3 py-2.5"><span className="block text-[10px] font-bold uppercase tracking-wide text-slate-400">Landlord</span><span className="mt-1 block font-semibold text-slate-700">{property.landlord_id ? landlords.find((item) => item.id === property.landlord_id)?.name || 'Assigned' : 'Not assigned'}</span></span>
-                    <span className="rounded-xl bg-slate-50 px-3 py-2.5"><span className="block text-[10px] font-bold uppercase tracking-wide text-slate-400">Rent due</span><span className="mt-1 block font-semibold text-slate-700">Day {property.rent_due_day} of each month</span></span>
-                    <span className="rounded-xl bg-slate-50 px-3 py-2.5"><span className="block text-[10px] font-bold uppercase tracking-wide text-slate-400">Unit inventory</span><span className="mt-1 block font-semibold text-slate-700">{units.filter((unit) => unit.property_id === property.id).length} recorded · {property.expected_unit_count} expected</span></span>
-                  </div>
-                  {property.unit_types?.length ? (
-                    <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
-                      <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Saved unit types</p>
-                      {property.unit_types.map((unitType) => (
-                        <div key={unitType.id} className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-                          <p className="font-semibold text-slate-800">
-                            {unitType.name} · {unitType.unit_count} units · KES {Number(unitType.monthly_rent).toLocaleString()} rent · KES {Number(unitType.security_deposit).toLocaleString()} security deposit
-                          </p>
-                          {unitType.utilities.length > 0 && (
-                            <p className="mt-1">
-                              Utilities: {unitType.utilities.map((utility) => (
-                                `${utility.name} (${utility.billing_method === 'fixed' ? `KES ${utility.fixed_amount}/month` : `KES ${utility.rate_per_unit}/unit`}${utility.deposit_amount ? `, KES ${utility.deposit_amount} deposit` : ''})`
-                              )).join('; ')}
-                            </p>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  ) : property.default_unit_type ? (
-                    <p className="mt-3 text-xs text-slate-500">
-                      Legacy default: {property.default_unit_type} · KES {Number(property.default_rent).toLocaleString()} monthly
-                    </p>
-                  ) : null}
-                  {Array.isArray(property.amenities) && property.amenities.length > 0 && <p className="mt-3 text-xs text-slate-500">Amenities: {property.amenities.map(String).join(', ')}</p>}
-                  {propertyRuleStatements(property.house_rules).length > 0 && (
-                    <div className="mt-3 text-xs text-slate-500">
-                      <p className="font-semibold">House rules</p>
-                      <ul className="mt-1 list-disc space-y-1 pl-5">
-                        {propertyRuleStatements(property.house_rules).map((rule, index) => <li key={`${index}-${rule}`}>{rule}</li>)}
-                      </ul>
-                    </div>
+                <PropertyProfileCard
+                  key={property.id}
+                  property={propertyProfile(
+                    property,
+                    branchById.get(property.branch_id)?.name || 'Branch',
+                    property.landlord_id
+                      ? landlords.find((item) => item.id === property.landlord_id)?.name || 'Assigned'
+                      : null,
+                    units.filter((unit) => unit.property_id === property.id).length,
                   )}
+                >
                   <MoveInSettingsEditor
                     property={property}
                     onSaved={(updatedProperty) => setProperties((current) => current.map((item) => (
                       item.id === updatedProperty.id ? updatedProperty : item
                     )))}
                   />
-                </article>
+                </PropertyProfileCard>
               ))
             ) : null}
             {filteredProperties.length === 0 && <p className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">No properties match the selected filters.</p>}

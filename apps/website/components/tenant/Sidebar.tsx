@@ -26,7 +26,7 @@ export function Sidebar() {
           }
           if (authData?.user?.name) {
             setIdentity((prev) => ({
-              unitCode: prev.unitCode || 'NAI-SV-A3',
+              unitCode: prev.unitCode,
               name: authData.user.name,
             }));
           }
@@ -40,21 +40,14 @@ export function Sidebar() {
         const data = await response.json();
         if (response.ok && data.tenant?.name) {
           setIdentity({
-            unitCode: data.tenant?.unit_code || 'NAI-SV-A3',
-            name: data.tenant?.name || 'Resident',
+            unitCode: data.tenant?.unit_code || '',
+            name: data.tenant.name,
           });
-          setPropertyName(data.tenant?.property_name || 'Sunset Villas');
+          setPropertyName(data.tenant?.property_name || 'Resident hub');
           return;
         }
       } catch {
-        // continue
       }
-
-      setIdentity((prev) => ({
-        unitCode: prev.unitCode || 'NAI-SV-A3',
-        name: prev.name || 'Brian Omondi',
-      }));
-      setPropertyName('Sunset Villas (Resident Hub)');
     };
     void loadTenant();
   }, []);
@@ -72,7 +65,7 @@ export function Sidebar() {
         <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#91a095]">Workspace</p>
         <p className="mt-1 truncate text-xs text-[#8a978e]">{propertyName === '...' ? 'Resident hub' : propertyName}</p>
         <p className="mt-1 truncate text-[11px] font-medium text-[#68776d]">
-          Unit {identity.unitCode || 'NAI-SV-A3'} · {identity.name || 'Resident'}
+          Unit {identity.unitCode || 'Not linked'} · {identity.name || 'Tenant'}
         </p>
       </div>
 

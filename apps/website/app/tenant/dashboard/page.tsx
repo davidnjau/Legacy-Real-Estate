@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronRight,
   ClipboardList,
+  Download,
   Home,
   Info,
   Loader2,
@@ -20,6 +21,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { PortalLoading } from '../../../components/property-officer/PortalUI';
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -471,7 +473,7 @@ export default function TenantDashboardPage() {
   };
 
   if (loading && !dashboard) {
-    return <p className="p-8 text-slate-500">Loading your tenant account…</p>;
+    return <PortalLoading label="Loading your tenant account" rows={5} />;
   }
   if (loadError && !dashboard) {
     return (
@@ -841,10 +843,15 @@ export default function TenantDashboardPage() {
                     <td className="px-5 py-4 font-mono text-xs text-slate-600">{pmt.reference}</td>
                     <td className="px-5 py-4">
                       {pmt.receipt ? (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
+                        <a
+                          href={`/api/tenant/payments/${pmt.id}/receipt`}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-900 hover:underline"
+                          aria-label={`Download receipt ${pmt.receipt.number} as PDF`}
+                        >
+                          <Download size={14} aria-hidden="true" />
                           <Receipt size={14} />
-                          {pmt.receipt.number}
-                        </span>
+                          {pmt.receipt.number} · PDF
+                        </a>
                       ) : (
                         <span className="text-xs text-slate-400">Pending</span>
                       )}

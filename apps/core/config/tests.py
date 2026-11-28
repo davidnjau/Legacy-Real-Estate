@@ -1107,6 +1107,9 @@ class UserAccessTests(TestCase):
             name="Period Report Property",
             property_type="Apartment",
             location="Nairobi",
+            amenities=["Parking"],
+            house_rules={"statements": ["Quiet hours after 10 PM"]},
+            default_handover_items=[{"name": "Keys", "quantity": 2}],
         )
         other_property = Property.objects.create(
             branch=self.nairobi,
@@ -1121,8 +1124,23 @@ class UserAccessTests(TestCase):
             national_id_or_passport="ID-PERIOD-REPORT-1",
             phone="254712349810",
         )
+        unit_type = PropertyUnitType.objects.create(
+            property=property_obj,
+            name="One bedroom",
+            unit_count=1,
+            monthly_rent=Decimal("1200.00"),
+            security_deposit=Decimal("1200.00"),
+        )
+        PropertyUnitTypeUtility.objects.create(
+            unit_type=unit_type,
+            utility_type=PropertyUnitTypeUtility.UTILITY_WATER,
+            name="Water",
+            billing_method=PropertyUnitTypeUtility.METHOD_FIXED,
+            fixed_amount=Decimal("100.00"),
+        )
         unit = Unit.objects.create(
             property=property_obj,
+            unit_type_definition=unit_type,
             code="PR-001",
             unit_type="One bedroom",
             status=Unit.STATUS_OCCUPIED,
@@ -1187,6 +1205,17 @@ class UserAccessTests(TestCase):
             amount=Decimal("100.00"),
             reason="Approved period-report test waiver",
             approved_by=director,
+        )
+        PropertyExpense.objects.create(
+            property=property_obj,
+            category="Repairs",
+            description="Period report expense",
+            amount=Decimal("250.00"),
+            effective_from=period_start,
+            submitted_by=director,
+            approved_by=director,
+            approved_at=timezone.now(),
+            status=PropertyExpense.STATUS_APPROVED,
         )
         other_tenant = Tenant.objects.create(
             branch=self.nairobi,
@@ -1255,9 +1284,26 @@ class UserAccessTests(TestCase):
         self.assertEqual(payload["summary"]["paid"], "500.00")
         self.assertEqual(payload["summary"]["waived"], "100.00")
         self.assertEqual(payload["summary"]["balance"], "400.00")
+        self.assertEqual(payload["summary"]["expenses"], "250.00")
+        self.assertEqual(payload["property"]["unit_count"], 1)
+        self.assertEqual(payload["property"]["amenities"], ["Parking"])
+        self.assertEqual(payload["property"]["house_rules"]["statements"], ["Quiet hours after 10 PM"])
+        self.assertEqual(payload["property"]["default_handover_items"], [{"name": "Keys", "quantity": 2}])
+        self.assertEqual(payload["property"]["unit_types"][0]["utilities"][0]["name"], "Water")
         self.assertEqual(payload["units"][0]["monthly_rent"], "1200.00")
         self.assertEqual(payload["units"][0]["fixed_utilities"], "100.00")
         self.assertEqual(payload["units"][0]["tenancies"][0]["payment_status"], "partially_paid")
+
+        property_list = self.client.get(
+            f"/api/v1/director/properties?agency_id={self.nairobi.agency_id}"
+        )
+        self.assertEqual(property_list.status_code, 200, property_list.content)
+        listed_property = next(
+            item for item in property_list.json()["properties"] if item["id"] == property_obj.pk
+        )
+        self.assertEqual(listed_property["unit_types"][0]["name"], "One bedroom")
+        self.assertEqual(listed_property["amenities"], ["Parking"])
+        self.assertEqual(listed_property["default_handover_items"], [{"name": "Keys", "quantity": 2}])
 
     def test_director_sees_officer_saved_property_and_units_with_branch_isolation(self):
         director = self.create_user(
@@ -1552,15 +1598,8 @@ class UserAccessTests(TestCase):
             ).exists()
         )
 
-    @patch("users.views._send_landlord_activation_email")
-    @patch("users.views.email_delivery_is_configured", return_value=True)
     @patch("users.views.queue_template_sms")
-    def test_property_officer_invites_and_activates_landlord(
-        self,
-        queue_sms,
-        email_is_configured,
-        send_activation_email,
-    ):
+    def test_property_officer_invites_and_activates_landlord(self, queue_sms):
         officer = self.create_user(email="landlord-onboarding-officer@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=officer.profile,
@@ -1584,7 +1623,7 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(invited.status_code, 201, invited.content)
         self.assertTrue(invited.json()["activation_sms_queued"])
-        self.assertTrue(invited.json()["activation_email_sent"])
+        self.assertFalse(invited.json()["activation_email_sent"])
         landlord = Landlord.objects.get(id_or_registration_number="LANDLORD-ONBOARD-1")
         user = self.user_model.objects.get(email="new-landlord@example.com")
         self.assertFalse(user.is_active)
@@ -1596,11 +1635,9 @@ class UserAccessTests(TestCase):
         challenge_id = challenge.pk
         self.assertEqual(str(challenge.pk), str(challenge_id))
         self.assertNotEqual(challenge.code_hash, code)
-        send_activation_email.assert_called_once_with(
-            user,
-            challenge.pk,
-            code,
-            link_existing_account=False,
+        self.assertEqual(
+            queue_sms.call_args.args[2]["activation_url"],
+            f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate",
         )
         activation_context = self.client.get(
             "/api/v1/auth/landlord/activate/context",
@@ -1608,6 +1645,23 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(activation_context.status_code, 200)
         self.assertFalse(activation_context.json()["existing_account"])
+        wrong_code = f"{(int(code) + 1) % 1_000_000:06d}"
+        invalid = self.client.post(
+            "/api/v1/auth/landlord/activate/verify",
+            data={"phone": landlord.phone, "code": wrong_code},
+            content_type="application/json",
+        )
+        self.assertEqual(invalid.status_code, 400)
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.attempts, 1)
+        verified = self.client.post(
+            "/api/v1/auth/landlord/activate/verify",
+            data={"phone": landlord.phone, "code": code},
+            content_type="application/json",
+        )
+        self.assertEqual(verified.status_code, 200, verified.content)
+        self.assertEqual(verified.json()["account_type"], "landlord")
+        self.assertEqual(verified.json()["full_name"], landlord.name)
 
         activated = self.client.post(
             "/api/v1/auth/landlord/activate",
@@ -3797,12 +3851,7 @@ class UserAccessTests(TestCase):
         "users.views.queue_template_sms",
         side_effect=[RuntimeError("sms unavailable"), None],
     )
-    @patch("users.views.email_delivery_is_configured", return_value=False)
-    def test_property_officer_can_retry_after_activation_sms_failure(
-        self,
-        email_is_configured,
-        queue_sms,
-    ):
+    def test_property_officer_can_retry_after_activation_sms_failure(self, queue_sms):
         officer = self.create_user(email="landlord-email-retry-officer@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=officer.profile,
@@ -3837,15 +3886,8 @@ class UserAccessTests(TestCase):
         self.assertEqual(queue_sms.call_count, 2)
         self.assertTrue(LandlordActivationChallenge.objects.filter(landlord=landlord).exists())
 
-    @patch("users.views._send_landlord_activation_email")
-    @patch("users.views.email_delivery_is_configured", return_value=True)
     @patch("users.views.queue_template_sms", side_effect=RuntimeError("sms unavailable"))
-    def test_landlord_can_activate_from_email_when_sms_queue_fails(
-        self,
-        queue_sms,
-        email_is_configured,
-        send_activation_email,
-    ):
+    def test_landlord_invitation_requires_activation_sms(self, queue_sms):
         officer = self.create_user(email="landlord-email-fallback-officer@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=officer.profile,
@@ -3866,30 +3908,14 @@ class UserAccessTests(TestCase):
             },
             content_type="application/json",
         )
-        self.assertEqual(invited.status_code, 201, invited.content)
+        self.assertEqual(invited.status_code, 503, invited.content)
         self.assertFalse(invited.json()["activation_sms_queued"])
-        self.assertTrue(invited.json()["activation_email_sent"])
+        self.assertFalse(invited.json()["activation_email_sent"])
         queue_sms.assert_called_once()
-
-        user = self.user_model.objects.get(email="landlord-email-fallback@example.com")
-        challenge = LandlordActivationChallenge.objects.get(
-            landlord__id_or_registration_number="LANDLORD-EMAIL-FALLBACK-1",
-        )
-        code = send_activation_email.call_args.args[2]
-        context = self.client.get(
-            "/api/v1/auth/landlord/activate/context",
-            {"challenge_id": challenge.pk},
-        )
-        self.assertEqual(context.status_code, 200)
-        activated = self.client.post(
-            "/api/v1/auth/landlord/activate",
-            data={"challenge_id": str(challenge.pk), "code": code},
-            content_type="application/json",
-        )
-        self.assertEqual(activated.status_code, 200, activated.content)
-        self.assertEqual(
-            self.client.get("/api/v1/auth/me").json()["user"]["id"],
-            user.pk,
+        self.assertFalse(
+            LandlordActivationChallenge.objects.filter(
+                landlord__id_or_registration_number="LANDLORD-EMAIL-FALLBACK-1",
+            ).exists()
         )
 
     @patch("users.views._send_staff_activation_email")
@@ -5227,6 +5253,7 @@ class UserAccessTests(TestCase):
             property=property_obj,
             code="HO-001",
             unit_type="One bedroom",
+            status=Unit.STATUS_BOOKED,
             bedrooms=1,
             meters={"water": "W-001"},
         )
@@ -5365,6 +5392,7 @@ class UserAccessTests(TestCase):
         tenancy.refresh_from_db()
         unit.refresh_from_db()
         self.assertEqual(package.handover_status, MoveInPackage.HANDOVER_STATUS_SUBMITTED)
+        self.assertEqual(unit.status, Unit.STATUS_OCCUPIED)
         self.assertEqual(package.keys_issued, 2)
         self.assertEqual(
             package.handover_inventory,
@@ -9603,7 +9631,7 @@ class UserAccessTests(TestCase):
         self.assertFalse(Tenancy.objects.filter(unit=vacant_unit).exists())
         self.assertEqual(Unit.objects.get(pk=vacant_unit.pk).status, Unit.STATUS_VACANT)
 
-    def test_move_in_occupancy_requires_confirmed_payment_and_start_date(self):
+    def test_move_in_occupancy_waits_for_caretaker_handover_even_when_paid(self):
         manager = self.create_user(phone="254712345684")
         manager.groups.add(Group.objects.get(name="Property Officer / Agent"))
         manager.profile.branches.add(self.nairobi)
@@ -9663,9 +9691,11 @@ class UserAccessTests(TestCase):
                 amount=charge.amount,
                 metadata={"move_in_charge_id": charge.pk},
             )
-            return unit, tenant, tenancy, invoice
+            return unit, tenant, tenancy, invoice, package
 
-        unit, tenant, tenancy, invoice = create_move_in("001", date(2000, 3, 1))
+        unit, tenant, tenancy, invoice, package = create_move_in(
+            "001", date(2000, 3, 1)
+        )
         payment_details = {
             "tenant": tenant,
             "received_at": timezone.now(),
@@ -9705,7 +9735,7 @@ class UserAccessTests(TestCase):
                 amount=Decimal(amount),
             )
 
-        self.assertFalse(sync_move_in_occupancy(tenancy.pk, as_of=date(2050, 3, 1)))
+        self.assertFalse(sync_move_in_occupancy(tenancy.pk))
         self.assertEqual(
             self.client.get(
                 f"/api/v1/tenancies/{tenancy.pk}/move-in-status"
@@ -9714,7 +9744,7 @@ class UserAccessTests(TestCase):
         )
         pending_payment.instrument_status = Payment.INSTRUMENT_CLEARED
         pending_payment.save(update_fields=["instrument_status"])
-        self.assertFalse(sync_move_in_occupancy(tenancy.pk, as_of=date(2050, 3, 1)))
+        self.assertFalse(sync_move_in_occupancy(tenancy.pk))
         final_payment = Payment.objects.create(
             **payment_details,
             amount=Decimal("10.00"),
@@ -9729,11 +9759,16 @@ class UserAccessTests(TestCase):
         )
         status = self.client.get(f"/api/v1/tenancies/{tenancy.pk}/move-in-status")
         self.assertEqual(status.status_code, 200, status.content)
-        self.assertEqual(status.json()["unit_status"], Unit.STATUS_OCCUPIED)
+        self.assertEqual(status.json()["unit_status"], Unit.STATUS_BOOKED)
+        unit.refresh_from_db()
+        self.assertEqual(unit.status, Unit.STATUS_BOOKED)
+        package.handover_status = MoveInPackage.HANDOVER_STATUS_SUBMITTED
+        package.save(update_fields=["handover_status"])
+        self.assertTrue(sync_move_in_occupancy(tenancy.pk))
         unit.refresh_from_db()
         self.assertEqual(unit.status, Unit.STATUS_OCCUPIED)
 
-        future_unit, future_tenant, future_tenancy, future_invoice = create_move_in(
+        future_unit, future_tenant, future_tenancy, future_invoice, future_package = create_move_in(
             "002", date(2050, 3, 10)
         )
         future_payment = Payment.objects.create(
@@ -9751,22 +9786,20 @@ class UserAccessTests(TestCase):
             amount=Decimal("100.00"),
         )
         self.assertFalse(
-            sync_move_in_occupancy(
-                future_tenancy.pk,
-                as_of=date(2050, 3, 9),
-            )
+            sync_move_in_occupancy(future_tenancy.pk)
         )
-        with patch(
-            "users.management.commands.sync_move_in_occupancy.timezone.localdate",
-            return_value=date(2050, 3, 10),
-        ):
-            first_run = StringIO()
-            call_command("sync_move_in_occupancy", stdout=first_run)
-            second_run = StringIO()
-            call_command("sync_move_in_occupancy", stdout=second_run)
+        first_run = StringIO()
+        call_command("sync_move_in_occupancy", stdout=first_run)
+        second_run = StringIO()
+        call_command("sync_move_in_occupancy", stdout=second_run)
         future_unit.refresh_from_db()
-        self.assertEqual(future_unit.status, Unit.STATUS_OCCUPIED)
-        self.assertIn("Marked 1", first_run.getvalue())
+        future_package.refresh_from_db()
+        self.assertEqual(future_unit.status, Unit.STATUS_BOOKED)
+        self.assertEqual(
+            future_package.handover_status,
+            MoveInPackage.HANDOVER_STATUS_PENDING,
+        )
+        self.assertIn("Marked 0", first_run.getvalue())
         self.assertIn("Marked 0", second_run.getvalue())
 
     def test_tenancy_api_rejects_invalid_term_configuration(self):
@@ -9897,7 +9930,7 @@ class UserAccessTests(TestCase):
         )
 
     @patch("users.views.queue_template_sms")
-    def test_move_in_invoice_uses_package_charges_and_waits_for_confirmed_payment(
+    def test_move_in_invoice_waits_for_handover_after_confirmed_payment(
         self,
         queue_sms,
     ):
@@ -10017,7 +10050,7 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(cleared.status_code, 200, cleared.content)
         unit.refresh_from_db()
-        self.assertEqual(unit.status, Unit.STATUS_OCCUPIED)
+        self.assertEqual(unit.status, Unit.STATUS_BOOKED)
         self.assertEqual(queue_sms.call_count, 1)
         activation_code = queue_sms.call_args.args[2]["code"]
         completed = self.client.post(
@@ -10033,6 +10066,8 @@ class UserAccessTests(TestCase):
         self.assertTrue(
             TenantActivationChallenge.objects.get(tenant=tenant).phone_verification_required
         )
+        unit.refresh_from_db()
+        self.assertEqual(unit.status, Unit.STATUS_BOOKED)
         self.client.force_login(user)
 
         duplicate = self.client.post(
@@ -10997,6 +11032,21 @@ class UserAccessTests(TestCase):
             item for item in payload["payments"] if item["id"] == current_payment.pk
         )
         self.assertEqual(payment_with_receipt["receipt"]["number"], "RCT-TENANT-DASH-1")
+        receipt_pdf = self.client.get(
+            f"/api/v1/tenant/payments/{current_payment.pk}/receipt"
+        )
+        self.assertEqual(receipt_pdf.status_code, 200)
+        self.assertEqual(receipt_pdf["Content-Type"], "application/pdf")
+        self.assertIn("RCT-TENANT-DASH-1.pdf", receipt_pdf["Content-Disposition"])
+        self.assertTrue(receipt_pdf.content.startswith(b"%PDF-1.4"))
+        self.client.force_login(other_user)
+        self.assertEqual(
+            self.client.get(
+                f"/api/v1/tenant/payments/{current_payment.pk}/receipt"
+            ).status_code,
+            404,
+        )
+        self.client.force_login(portal_user)
         self.assertNotIn(
             other_invoice.number,
             {item["number"] for item in payload["invoices"]},
@@ -11499,6 +11549,125 @@ class UserAccessTests(TestCase):
             {other_property.pk},
         )
 
+    def test_landlord_property_records_include_selected_month_tenancy_metrics(self):
+        landlord_user, property_obj = self.create_portal_landlord(
+            email="property-month-landlord@example.com"
+        )
+        property_obj.amenities = ["Parking"]
+        property_obj.house_rules = {"statements": ["Quiet hours after 10 PM"]}
+        property_obj.default_handover_items = [{"name": "Keys", "quantity": 2}]
+        property_obj.save(update_fields=["amenities", "house_rules", "default_handover_items"])
+        unit_type = PropertyUnitType.objects.create(
+            property=property_obj,
+            name="Studio",
+            unit_count=1,
+            monthly_rent=Decimal("1000.00"),
+            security_deposit=Decimal("500.00"),
+        )
+        PropertyUnitTypeUtility.objects.create(
+            unit_type=unit_type,
+            utility_type=PropertyUnitTypeUtility.UTILITY_WATER,
+            name="Water",
+            billing_method=PropertyUnitTypeUtility.METHOD_FIXED,
+            fixed_amount=Decimal("200.00"),
+        )
+        unit = Unit.objects.create(
+            property=property_obj,
+            unit_type_definition=unit_type,
+            code="PROPERTY-MONTH-1",
+            unit_type="Studio",
+            status=Unit.STATUS_OCCUPIED,
+        )
+        tenant = Tenant.objects.create(
+            branch=self.nairobi,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Monthly Property Tenant",
+            national_id_or_passport="ID-PROPERTY-MONTH-1",
+            phone="254712345670",
+        )
+        today = timezone.localdate()
+        period_start = today.replace(day=1)
+        tenancy = Tenancy.objects.create(
+            unit=unit,
+            tenant=tenant,
+            tenancy_type=Tenancy.TYPE_FIXED_TERM,
+            start_date=period_start,
+            end_date=today + timedelta(days=30),
+            due_day=1,
+        )
+        invoice = Invoice.objects.create(
+            branch=self.nairobi,
+            tenancy=tenancy,
+            number="INV-PROPERTY-MONTH-1",
+            period_start=period_start,
+            period_end=today,
+            due_date=today,
+            total=Decimal("1000.00"),
+            status=Invoice.STATUS_ISSUED,
+        )
+        payment = Payment.objects.create(
+            tenant=tenant,
+            amount=Decimal("400.00"),
+            reference="PROPERTY-MONTH-PAYMENT-1",
+            source=Payment.SOURCE_MPESA,
+            received_at=timezone.now(),
+            status=Payment.STATUS_ALLOCATED,
+            allocated_amount=Decimal("400.00"),
+        )
+        PaymentAllocation.objects.create(
+            payment=payment,
+            invoice=invoice,
+            amount=Decimal("400.00"),
+        )
+        self.client.force_login(landlord_user)
+
+        response = self.client.get(
+            f"/api/v1/landlord/properties?month={period_start:%Y-%m}"
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        property_payload = next(
+            item for item in response.json()["properties"] if item["id"] == property_obj.pk
+        )
+        self.assertEqual(property_payload["summary"]["invoiced"], "1000.00")
+        self.assertEqual(property_payload["summary"]["paid"], "400.00")
+        self.assertEqual(property_payload["summary"]["balance"], "600.00")
+        self.assertEqual(property_payload["summary"]["expenses"], "0.00")
+        self.assertEqual(property_payload["amenities"], ["Parking"])
+        self.assertEqual(property_payload["house_rules"]["statements"], ["Quiet hours after 10 PM"])
+        self.assertEqual(property_payload["default_handover_items"], [{"name": "Keys", "quantity": 2}])
+        self.assertEqual(property_payload["unit_types"][0]["utilities"][0]["name"], "Water")
+        unit_payload = next(
+            item for item in property_payload["units"] if item["id"] == unit.pk
+        )
+        tenancy_payload = unit_payload["tenancies"][0]
+        self.assertEqual(tenancy_payload["tenant_name"], tenant.name)
+        self.assertEqual(tenancy_payload["tenancy_type"], Tenancy.TYPE_FIXED_TERM)
+        self.assertEqual(tenancy_payload["start_date"], period_start.isoformat())
+        self.assertEqual(tenancy_payload["invoiced"], "1000.00")
+        self.assertEqual(tenancy_payload["paid"], "400.00")
+        self.assertEqual(tenancy_payload["balance"], "600.00")
+        self.assertEqual(tenancy_payload["payment_status"], "partially_paid")
+
+        detail_response = self.client.get(
+            f"/api/v1/landlord/properties/{property_obj.pk}/profile?month={period_start:%Y-%m}"
+        )
+        self.assertEqual(detail_response.status_code, 200, detail_response.content)
+        self.assertEqual(
+            detail_response.json()["property"]["summary"]["invoiced"],
+            "1000.00",
+        )
+        self.assertEqual(
+            detail_response.json()["property"]["units"][0]["tenancies"][0]["tenant_name"],
+            tenant.name,
+        )
+
+        next_month = (period_start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        future_month_response = self.client.get(
+            f"/api/v1/landlord/properties?month={next_month:%Y-%m}"
+        )
+        self.assertEqual(future_month_response.status_code, 400)
+
     def test_landlord_property_details_and_inspection_photos_are_owner_scoped(self):
         landlord_user, property_obj = self.create_portal_landlord(
             email="property-details-landlord@example.com"
@@ -11982,6 +12151,22 @@ class UserAccessTests(TestCase):
             unit_type="One bedroom",
             status=Unit.STATUS_OCCUPIED,
         )
+        unit_type = PropertyUnitType.objects.create(
+            property=property_obj,
+            name="Statement one bedroom",
+            monthly_rent=Decimal("10000.00"),
+            security_deposit=Decimal("14500.00"),
+        )
+        PropertyUnitTypeUtility.objects.create(
+            unit_type=unit_type,
+            utility_type=PropertyUnitTypeUtility.UTILITY_WATER,
+            name="Water",
+            billing_method=PropertyUnitTypeUtility.METHOD_FIXED,
+            fixed_amount=Decimal("0.00"),
+            deposit_amount=Decimal("500.00"),
+        )
+        unit.unit_type_definition = unit_type
+        unit.save(update_fields=["unit_type_definition"])
         tenant = Tenant.objects.create(
             branch=self.nairobi,
             tenant_type=Tenant.INDIVIDUAL,
@@ -12180,6 +12365,14 @@ class UserAccessTests(TestCase):
         self.assertEqual(statement["summary"]["net_payout"], "7150.00")
         self.assertEqual(statement["trust_deposits_total"], "12000.00")
         self.assertEqual(len(statement["trust_deposits"]), 1)
+        self.assertEqual(
+            statement["trust_deposits"][0]["security_deposit_target"],
+            "14500.00",
+        )
+        self.assertEqual(
+            statement["trust_deposits"][0]["utility_deposits"],
+            [{"name": "Water", "amount": "500.00", "utility_type": "water"}],
+        )
         self.assertEqual(len(statement["remittances"]), 1)
         self.assertEqual(statement["remittances"][0]["status"], LandlordRemittance.STATUS_PAID)
         self.assertEqual(
@@ -13183,7 +13376,7 @@ class UserAccessTests(TestCase):
         self.assertEqual([item["id"] for item in accounts], [same_agency_user.pk])
         self.assertEqual(
             set(accounts[0]),
-            {"id", "name", "email", "phone"},
+            {"id", "name", "email", "phone", "id_or_registration_number"},
         )
 
     def test_phone_only_user_can_sign_in(self):
@@ -14360,7 +14553,7 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
                     "property_name": self.property.name,
                     "unit_code": self.unit.code,
                 },
-            ),
+            ).casefold(),
         )
         self.assertEqual(
             _queue_tenant_account_link_notification(settlement, None, None),
@@ -14948,6 +15141,53 @@ class MoveInSettlementTests(TestCase):
         self.assertEqual(profile_response.json()["profile"]["unitCode"], "MI-101")
         self.assertEqual(self.client.get("/api/v1/tenant/unit-status").json()["status"], "occupied")
 
+    def test_tenant_profile_reads_named_water_deposit_when_legacy_amount_is_zero(self):
+        tenant_user = get_user_model().objects.create_user(
+            username="named-deposit-tenant@example.com",
+            email="named-deposit-tenant@example.com",
+            password="secure-password",
+        )
+        tenant_user.groups.add(Group.objects.get(name="Tenant (portal)"))
+        tenant = Tenant.objects.create(
+            branch=self.branch,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Named Deposit Tenant",
+            national_id_or_passport="ID-NAMED-DEPOSIT-1",
+            phone="254712340002",
+            email=tenant_user.email,
+            portal_user=tenant_user,
+        )
+        today = timezone.localdate()
+        Tenancy.objects.create(
+            unit=self.unit,
+            tenant=tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=today,
+            due_day=1,
+        )
+        MoveInSettlement.objects.create(
+            unit=self.unit,
+            tenant=tenant,
+            tenant_name=tenant.name,
+            tenant_email=tenant.email,
+            tenant_phone=tenant.phone,
+            deposit_amount=Decimal("2000.00"),
+            water_deposit_amount=Decimal("0.00"),
+            utility_deposits=[{"name": "Water", "amount": "500.00"}],
+            expected_move_in_date=today,
+            status=MoveInSettlement.STATUS_ACTIVE,
+        )
+
+        self.client.force_login(tenant_user)
+        response = self.client.get("/api/v1/tenant/profile")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["profile"]["waterDeposit"], 500.0)
+        self.assertEqual(
+            response.json()["profile"]["utilityDeposits"],
+            [{"name": "Water", "amount": 500.0, "utilityType": "water"}],
+        )
+
     @patch("users.views.queue_template_sms")
     @override_settings(PUBLIC_SITE_URL="https://legacy.example/")
     def test_activation_materializes_settlement_charges_for_future_invoices(self, queue_sms):
@@ -15440,6 +15680,79 @@ class WhatsAppBotTests(TestCase):
         self.assertEqual(contact.tenant_id, tenant.pk)
         self.assertTrue(
             AuditLog.objects.filter(action="whatsapp.contact_verified").exists()
+        )
+
+    def test_landlord_can_activate_and_link_whatsapp_with_sms_code(self):
+        from django.contrib.auth.hashers import make_password
+        from users.models import ConversationState, LandlordActivationChallenge, UserProfile, WhatsAppContact
+        from users import whatsapp_bot
+
+        identity = "WA-LANDLORD-4321"
+        phone = "254700004321"
+        user = self.user_model.objects.create_user(
+            username="wa-landlord@example.com",
+            email="wa-landlord@example.com",
+            is_active=False,
+        )
+        profile = UserProfile.objects.create(
+            user=user,
+            name="WhatsApp Landlord",
+            phone=phone,
+            id_or_registration_number=identity,
+        )
+        profile.branches.add(self.branch)
+        landlord = Landlord.objects.create(
+            branch=self.branch,
+            name="WhatsApp Landlord",
+            id_or_registration_number=identity,
+            phone=phone,
+            email=user.email,
+            portal_user=user,
+        )
+        code = "123456"
+        challenge = LandlordActivationChallenge.objects.create(
+            landlord=landlord,
+            code_hash=make_password(code),
+            expires_at=timezone.now() + timedelta(hours=48),
+        )
+        contact = WhatsAppContact.objects.create(wa_id=phone)
+        state = ConversationState.objects.create(contact=contact)
+
+        with patch.object(whatsapp_bot, "_post_message") as post:
+            whatsapp_bot.handle_inbound_message(
+                self._message(contact.wa_id, text="hello")
+            )
+            whatsapp_bot.handle_inbound_message(
+                self._message(contact.wa_id, text=identity)
+            )
+            state.refresh_from_db()
+            self.assertEqual(
+                state.state.get("landlord_activation_challenge_id"),
+                str(challenge.pk),
+            )
+            whatsapp_bot.handle_inbound_message(
+                self._message(contact.wa_id, text="654321")
+            )
+            challenge.refresh_from_db()
+            self.assertEqual(challenge.attempts, 1)
+            whatsapp_bot.handle_inbound_message(
+                self._message(contact.wa_id, text=code)
+            )
+
+        user.refresh_from_db()
+        landlord.refresh_from_db()
+        contact.refresh_from_db()
+        self.assertTrue(user.is_active)
+        self.assertEqual(landlord.portal_user_id, user.pk)
+        self.assertEqual(contact.user_id, user.pk)
+        self.assertIsNotNone(contact.verified_at)
+        self.assertTrue(user.groups.filter(name=LANDLORD_PORTAL_ROLE).exists())
+        self.assertFalse(
+            LandlordActivationChallenge.objects.filter(landlord=landlord).exists()
+        )
+        self.assertIn(
+            "Landlord services",
+            str(post.call_args_list[-1].args[0]),
         )
 
         other = "254700009999"
@@ -16074,6 +16387,8 @@ class WhatsAppBotTests(TestCase):
         from users.views import _move_in_condition_requirements
 
         tenant, tenancy = self._tenant_with_tenancy("70")
+        tenancy.unit.status = Unit.STATUS_BOOKED
+        tenancy.unit.save(update_fields=["status"])
         manager = self.user_model.objects.create_user(
             username="wa-handover-manager@example.com",
             email="wa-handover-manager@example.com",
@@ -16204,7 +16519,9 @@ class WhatsAppBotTests(TestCase):
             )
 
         package.refresh_from_db()
+        tenancy.unit.refresh_from_db()
         self.assertEqual(package.handover_status, MoveInPackage.HANDOVER_STATUS_SUBMITTED)
+        self.assertEqual(tenancy.unit.status, Unit.STATUS_OCCUPIED)
         self.assertEqual(package.keys_issued, 2)
         self.assertEqual(
             package.handover_inventory,
@@ -17031,7 +17348,7 @@ class WhatsAppBotTests(TestCase):
         challenge.refresh_from_db()
         self.assertIsNotNone(challenge.used_at)
 
-    def test_landlord_id_on_whatsapp_redirects_politely_to_web_portal(self):
+    def test_landlord_without_activation_code_is_prompted_to_request_one(self):
         from users.models import Landlord, WhatsAppContact
         from users import whatsapp_bot
 
@@ -17050,8 +17367,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIsNone(contact.verified_at)
         self.assertEqual(contact.failed_verifications, 0)
         body = post.call_args.args[0]["text"]["body"]
-        self.assertIn("WhatsApp access for landlords is coming soon", body)
-        self.assertIn("/login", body)
+        self.assertIn("not ready to activate", body)
+        self.assertIn("resend the activation code", body)
 
     @override_settings(
         WHATSAPP_BACKEND="users.whatsapp.ConsoleWhatsAppBackend",

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { ArrowRight, Receipt, RefreshCw } from 'lucide-react';
+import { PortalLoading, PortalSectionBanner } from '../../../components/property-officer/PortalUI';
 
 type PropertyExpenses = {
   id: number;
@@ -67,14 +68,12 @@ export default function LandlordExpensesPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
+      <PortalSectionBanner
+        eyebrow="Portfolio finances"
+        title="Property expenses"
+        description="See expenses recorded for your properties, separated into approved amounts and items still awaiting review."
+      />
       <header className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">My portfolio</p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">Property expenses</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Approved and submitted expenses for properties linked to your landlord account{periodLabel ? ` · ${periodLabel}` : ''}.
-          </p>
-        </div>
         <button
           type="button"
           onClick={() => void loadExpenses()}
@@ -89,7 +88,7 @@ export default function LandlordExpensesPage() {
       {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">{error}</p>}
 
       {loading && !data ? (
-        <p className="text-sm text-slate-500">Loading expenses for your properties…</p>
+        <PortalLoading label={`Loading expenses${periodLabel ? ` for ${periodLabel}` : ''}`} rows={3} />
       ) : data && data.properties.length > 0 ? (
         <>
           <section className="grid gap-4 sm:grid-cols-2">

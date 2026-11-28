@@ -1,8 +1,14 @@
 'use client';
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import {
+  PortalLoading,
+  PortalPagination,
+  PortalSectionBanner,
+  usePortalPagination,
+} from '../../../components/property-officer/PortalUI';
 
 type RemittanceSummary = {
   collected_invoice_allocations: string;
@@ -71,6 +77,10 @@ export default function LandlordRemittancesPage() {
   const [userId, setUserId] = useState<number | null>(null);
   const [payoutReferences, setPayoutReferences] = useState<Record<number, string>>({});
   const [payoutDates, setPayoutDates] = useState<Record<number, string>>({});
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [periodFrom, setPeriodFrom] = useState('');
+  const [periodTo, setPeriodTo] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -182,15 +192,25 @@ export default function LandlordRemittancesPage() {
     }
   };
 
+  const filteredRemittances = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return data.remittances.filter((remittance) => (
+      (!query || remittance.landlord.name.toLowerCase().includes(query)) &&
+      (statusFilter === 'all' || remittance.status === statusFilter) &&
+      (!periodFrom || remittance.period_end >= periodFrom) &&
+      (!periodTo || remittance.period_start <= periodTo)
+    ));
+  }, [data.remittances, periodFrom, periodTo, search, statusFilter]);
+  const remittancePagination = usePortalPagination(filteredRemittances);
+
   return (
     <div className="space-y-6">
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold text-slate-900">Landlord remittances</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Prepare, independently approve, and track manual landlord payments. No payment is sent by this system.
-          </p>
-        </div>
+      <PortalSectionBanner
+        eyebrow="Portfolio finances"
+        title="Landlord remittances"
+        description="Review remittance calculations, independent approval status, and recorded manual payouts. This system does not send payments."
+      />
+      <header className="flex flex-wrap items-start justify-end gap-4">
         <button type="button" onClick={() => void loadData()} disabled={loading} className="inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold disabled:opacity-60">
           <RefreshCw size={16} className={loading ? 'animate-spin' : ''} /> Refresh
         </button>
@@ -221,11 +241,37 @@ export default function LandlordRemittancesPage() {
         </form>
       )}
 
-      {loading && <p className="text-sm text-slate-600">Loading remittances…</p>}
+      {loading && <PortalLoading label="Loading remittance records" rows={3} />}
       {!loading && !error && data.remittances.length === 0 && <p className="rounded-xl border bg-white p-5 text-sm text-slate-600">No remittances have been prepared.</p>}
 
-      <div className="space-y-4">
-        {data.remittances.map((remittance) => (
+      {data.remittances.length > 0 && (
+        <section className="space-y-4">
+          <div className="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="grid gap-1 text-xs font-medium text-slate-600">
+              Search landlord
+              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Landlord name" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </label>
+            <label className="grid gap-1 text-xs font-medium text-slate-600">
+              Status
+              <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                <option value="all">All statuses</option>
+                {Array.from(new Set(data.remittances.map((remittance) => remittance.status))).sort().map((status) => (
+                  <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>
+                ))}
+              </select>
+            </label>
+            <label className="grid gap-1 text-xs font-medium text-slate-600">
+              Period overlaps from
+              <input type="date" value={periodFrom} onChange={(event) => setPeriodFrom(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </label>
+            <label className="grid gap-1 text-xs font-medium text-slate-600">
+              Period overlaps to
+              <input type="date" value={periodTo} onChange={(event) => setPeriodTo(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </label>
+          </div>
+          {filteredRemittances.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-sm text-slate-600">No remittances match these filters.</p>
+          ) : remittancePagination.pageRecords.map((remittance) => (
           <article key={remittance.id} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
@@ -283,8 +329,17 @@ export default function LandlordRemittancesPage() {
               )}
             </div>
           </article>
-        ))}
-      </div>
+          ))}
+          <PortalPagination
+            page={remittancePagination.page}
+            pageCount={remittancePagination.pageCount}
+            pageSize={remittancePagination.pageSize}
+            total={filteredRemittances.length}
+            onPageChange={remittancePagination.setPage}
+            onPageSizeChange={remittancePagination.setPageSize}
+          />
+        </section>
+      )}
     </div>
   );
 }

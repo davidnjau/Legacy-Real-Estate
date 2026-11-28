@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { Building2, KeyRound, Mail, ArrowRight } from 'lucide-react';
+import { Building2, KeyRound, ArrowRight } from 'lucide-react';
 
 export default function ExistingTenantPage() {
   return (
@@ -18,27 +18,15 @@ export default function ExistingTenantPage() {
             <div className="flex gap-3">
               <KeyRound className="text-amber-600 shrink-0" size={20} />
               <div>
-                <h2 className="font-bold text-amber-900">Have a claim code?</h2>
+                <h2 className="font-bold text-amber-900">Have an activation code?</h2>
                 <p className="text-sm text-amber-800 mt-1">
-                  Enter your unit number and 48-hour code, then create your password.
+                  Enter the phone number that received your SMS and the activation code. You can also activate through WhatsApp.
                 </p>
               </div>
             </div>
-            <Link href="/activate" className="mt-4 w-full inline-flex items-center justify-center gap-2 bg-amber-600 hover:bg-amber-700 text-white font-bold py-2.5 rounded-lg">
-              Activate with Claim Code <ArrowRight size={18} />
+            <Link href="/activate?accountType=tenant" className="mt-4 w-full inline-flex items-center justify-center gap-2 bg-amber-600 hover:bg-amber-700 text-white font-bold py-2.5 rounded-lg">
+              Activate with code <ArrowRight size={18} />
             </Link>
-          </div>
-
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-            <div className="flex gap-3">
-              <Mail className="text-emerald-600 shrink-0" size={20} />
-              <div>
-                <h2 className="font-bold text-emerald-900">Received an email?</h2>
-                <p className="text-sm text-emerald-800 mt-1">
-                  Open the activation link in your email to create your password directly.
-                </p>
-              </div>
-            </div>
           </div>
 
           <p className="text-center text-sm text-slate-600">

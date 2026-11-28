@@ -478,25 +478,14 @@ export default function LoginPage() {
                       {isLoading ? 'Sending code…' : 'Send sign-in code'}
                       <ArrowRight size={16} />
                     </button>
-                    <div className="space-y-1.5 text-center text-sm text-slate-600">
-                      <p>
-                        Activating a tenant account?{' '}
-                        <Link
-                          href={`/activate?phone=${encodeURIComponent(identifier)}`}
-                          className="font-semibold text-emerald-800 underline"
-                        >
-                          Enter your activation code
-                        </Link>
-                      </p>
-                      <p>
-                        Activating a landlord account?{' '}
-                        <Link
-                          href={`/activate-landlord?phone=${encodeURIComponent(identifier)}`}
-                          className="font-semibold text-emerald-800 underline"
-                        >
-                          Enter your activation code
-                        </Link>
-                      </p>
+                    <div className="text-center text-sm text-slate-600">
+                      Activating a tenant or landlord account?{' '}
+                      <Link
+                        href={`/activate?phone=${encodeURIComponent(identifier)}`}
+                        className="font-semibold text-emerald-800 underline"
+                      >
+                        Enter your activation code
+                      </Link>
                     </div>
                   </form>
                 ) : (

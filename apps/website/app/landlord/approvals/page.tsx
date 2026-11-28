@@ -1,7 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, ClipboardCheck, RefreshCw, X } from 'lucide-react';
+import {
+  PortalLoading,
+  PortalPagination,
+  PortalSectionBanner,
+  usePortalPagination,
+} from '../../../components/property-officer/PortalUI';
 
 type Quotation = {
   id: number;
@@ -34,6 +40,7 @@ export default function LandlordApprovalsPage() {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState('');
   const [rejectionReasons, setRejectionReasons] = useState<Record<number, string>>({});
+  const [propertyFilter, setPropertyFilter] = useState('all');
 
   const loadQuotations = useCallback(async () => {
     setLoading(true);
@@ -94,19 +101,28 @@ export default function LandlordApprovalsPage() {
     }
   };
 
+  const filteredQuotations = useMemo(
+    () => quotations.filter((quotation) =>
+      propertyFilter === 'all' || String(quotation.property_id) === propertyFilter,
+    ),
+    [propertyFilter, quotations],
+  );
+  const quotationPagination = usePortalPagination(filteredQuotations);
+  const propertyOptions = useMemo(
+    () => Array.from(
+      new Map(quotations.map(({ property_id, property_name }) => [property_id, property_name])).entries(),
+    ),
+    [quotations],
+  );
+
   return (
     <div className="mx-auto max-w-6xl space-y-6">
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">My portfolio</p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-            Expense approvals
-          </h1>
-          <p className="mt-1 max-w-3xl text-sm text-slate-600">
-            Review maintenance quotations above the approval threshold in your management agreement.
-            Approved landlord allocations are included in statements and remittances prepared afterward.
-          </p>
-        </div>
+      <PortalSectionBanner
+        eyebrow="Portfolio finances"
+        title="Expense approvals"
+        description="Review maintenance quotations above your agreement threshold. Approved landlord allocations appear in statements prepared afterward."
+      />
+      <header className="flex flex-wrap items-end justify-end gap-4">
         <button
           type="button"
           onClick={() => void loadQuotations()}
@@ -125,10 +141,19 @@ export default function LandlordApprovalsPage() {
       )}
 
       {loading && quotations.length === 0 ? (
-        <p className="text-sm text-slate-500">Loading quotations for your properties…</p>
+        <PortalLoading label="Loading quotation approvals" rows={3} />
       ) : quotations.length > 0 ? (
         <section aria-label="Pending maintenance quotations" className="space-y-4">
-          {quotations.map((quotation) => (
+          <label className="grid max-w-sm gap-1 text-sm font-medium text-slate-700">
+            Property
+            <select value={propertyFilter} onChange={(event) => setPropertyFilter(event.target.value)} className="rounded-lg border border-slate-300 bg-white px-3 py-2">
+              <option value="all">All properties</option>
+              {propertyOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          </label>
+          {filteredQuotations.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-sm text-slate-600">No pending quotations match this property.</p>
+          ) : quotationPagination.pageRecords.map((quotation) => (
             <article
               key={quotation.id}
               className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6"
@@ -204,6 +229,16 @@ export default function LandlordApprovalsPage() {
               </div>
             </article>
           ))}
+          {filteredQuotations.length > 0 && (
+            <PortalPagination
+              page={quotationPagination.page}
+              pageCount={quotationPagination.pageCount}
+              pageSize={quotationPagination.pageSize}
+              total={filteredQuotations.length}
+              onPageChange={quotationPagination.setPage}
+              onPageSizeChange={quotationPagination.setPageSize}
+            />
+          )}
         </section>
       ) : !loading && !error ? (
         <section className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">

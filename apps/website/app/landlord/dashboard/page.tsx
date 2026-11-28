@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import Link from 'next/link';
+import { PortalLoading } from '../../../components/property-officer/PortalUI';
 
 /* ─── Types ─────────────────────────────────────────────────────────────── */
 
@@ -190,16 +191,13 @@ export default function LandlordDashboard() {
   if (!data) {
     return (
       <div className="min-h-screen space-y-4 bg-slate-50 pb-12">
-        <p
-          role={error ? 'alert' : 'status'}
-          className={`rounded-xl border p-5 text-sm ${
-            error
-              ? 'border-red-200 bg-red-50 text-red-800'
-              : 'border-slate-200 bg-white text-slate-600'
-          }`}
-        >
-          {error ? `Could not load dashboard data: ${error}` : 'Loading portfolio dashboard…'}
-        </p>
+        {error ? (
+          <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-5 text-sm text-red-800">
+            Could not load dashboard data: {error}
+          </p>
+        ) : (
+          <PortalLoading label="Loading portfolio dashboard" rows={5} />
+        )}
         {error && (
           <button
             type="button"

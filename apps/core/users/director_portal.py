@@ -25,6 +25,7 @@ from users.models import (
     Payment,
     PaymentAllocation,
     Property,
+    PropertyExpense,
     Tenancy,
     Unit,
     UnitCharge,
@@ -455,6 +456,67 @@ def director_overview(request):
     )
 
 
+def _director_property_profile(property_obj):
+    return {
+        "rent_due_day": property_obj.rent_due_day,
+        "billing_mode": property_obj.billing_mode,
+        "default_unit_type": property_obj.default_unit_type,
+        "default_rent": str(property_obj.default_rent),
+        "security_deposit": str(property_obj.security_deposit),
+        "move_in_letting_fee": str(property_obj.move_in_letting_fee),
+        "amenities": property_obj.amenities if isinstance(property_obj.amenities, list) else [],
+        "house_rules": property_obj.house_rules if isinstance(property_obj.house_rules, dict) else {},
+        "default_handover_items": (
+            property_obj.default_handover_items
+            if isinstance(property_obj.default_handover_items, list)
+            else []
+        ),
+        "caretakers": [
+            {
+                "id": assignment.caretaker_id,
+                "name": assignment.caretaker.profile.name,
+                "email": assignment.caretaker.email,
+                "phone": assignment.caretaker.profile.phone,
+            }
+            for assignment in property_obj.caretaker_assignments.all()
+            if assignment.ended_at is None
+        ],
+        "unit_types": [
+            {
+                "id": unit_type.pk,
+                "name": unit_type.name,
+                "unit_count": unit_type.unit_count,
+                "monthly_rent": str(unit_type.monthly_rent),
+                "security_deposit": str(unit_type.security_deposit),
+                "utilities": [
+                    {
+                        "utility_type": utility.utility_type,
+                        "name": utility.name,
+                        "billing_method": utility.billing_method,
+                        "fixed_amount": (
+                            str(utility.fixed_amount)
+                            if utility.fixed_amount is not None
+                            else None
+                        ),
+                        "rate_per_unit": (
+                            str(utility.rate_per_unit)
+                            if utility.rate_per_unit is not None
+                            else None
+                        ),
+                        "deposit_amount": (
+                            str(utility.deposit_amount)
+                            if utility.deposit_amount is not None
+                            else None
+                        ),
+                    }
+                    for utility in unit_type.utilities.all()
+                ],
+            }
+            for unit_type in property_obj.unit_types.all()
+        ],
+    }
+
+
 @require_GET
 def director_properties(request):
     membership, error = _director_membership(request, request.GET.get("agency_id"))
@@ -475,7 +537,11 @@ def director_properties(request):
                 distinct=True,
             ),
         )
-        .prefetch_related("landlord__management_agreements")
+        .prefetch_related(
+            "landlord__management_agreements",
+            "unit_types__utilities",
+            "caretaker_assignments__caretaker__profile",
+        )
         .order_by("branch__name", "name", "id")
     )
     rows = []
@@ -540,6 +606,7 @@ def director_properties(request):
                     }
                     for unit in item.units.order_by("code", "id")
                 ],
+                **_director_property_profile(item),
             }
         )
     return JsonResponse(
@@ -565,6 +632,10 @@ def director_property_detail(request, property_id):
     property_obj = (
         Property.objects.filter(pk=property_id, branch__in=branches)
         .select_related("branch", "landlord")
+        .prefetch_related(
+            "unit_types__utilities",
+            "caretaker_assignments__caretaker__profile",
+        )
         .first()
     )
     if property_obj is None:
@@ -597,6 +668,12 @@ def director_property_detail(request, property_id):
         period_start__range=(start, end),
     )
     summary, invoice_records = _invoice_period_report(invoices)
+    expenses = PropertyExpense.objects.filter(
+        property=property_obj,
+        status=PropertyExpense.STATUS_APPROVED,
+        effective_from__range=(start, end),
+        approved_at__date__lte=end,
+    ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
     invoices_by_tenancy = {}
     for invoice in invoice_records:
         invoices_by_tenancy.setdefault(invoice["tenancy_id"], []).append(invoice)
@@ -658,6 +735,7 @@ def director_property_detail(request, property_id):
                 {
                     "id": tenancy.pk,
                     "tenant_name": tenancy.tenant.name,
+                    "tenancy_type": tenancy.tenancy_type,
                     "start_date": tenancy.start_date.isoformat(),
                     "end_date": tenancy.end_date.isoformat() if tenancy.end_date else None,
                     "status": tenancy.status,
@@ -716,6 +794,7 @@ def director_property_detail(request, property_id):
                 "property_type": property_obj.property_type,
                 "location": property_obj.location,
                 "address": property_obj.address,
+                "unit_count": len(unit_records),
                 "branch": {
                     "id": property_obj.branch_id,
                     "name": property_obj.branch.name,
@@ -726,6 +805,7 @@ def director_property_detail(request, property_id):
                     if property_obj.landlord_id
                     else None
                 ),
+                **_director_property_profile(property_obj),
             },
             "summary": {
                 "invoice_count": summary["invoice_count"],
@@ -736,6 +816,7 @@ def director_property_detail(request, property_id):
                 "paid": str(summary["paid"]),
                 "waived": str(summary["waived"]),
                 "balance": str(summary["balance"]),
+                "expenses": str(expenses),
             },
             "units": unit_records,
         }

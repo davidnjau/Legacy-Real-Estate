@@ -1,8 +1,14 @@
 // app/tenant/maintenance/page.tsx
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, Clock, CheckCircle2, AlertCircle, MessageSquare, Send, ChevronDown, ChevronUp } from 'lucide-react';
+import {
+  PortalLoading,
+  PortalPagination,
+  PortalSectionBanner,
+  usePortalPagination,
+} from '../../../components/property-officer/PortalUI';
 
 type Ticket = {
   id: number;
@@ -56,6 +62,8 @@ export default function TenantMaintenance() {
     priority: 'normal',
   });
   const [expandedTicket, setExpandedTicket] = useState<number | null>(null);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
   const [comments, setComments] = useState<Record<string, Comment[]>>({});
   const [loadingComments, setLoadingComments] = useState<number | null>(null);
   const [replies, setReplies] = useState<Record<string, string>>({});
@@ -168,12 +176,22 @@ export default function TenantMaintenance() {
     }
   };
 
+  const filteredTickets = useMemo(
+    () => tickets.filter((ticket) =>
+      (statusFilter === 'all' || ticket.status === statusFilter) &&
+      (categoryFilter === 'all' || ticket.category === categoryFilter),
+    ),
+    [categoryFilter, statusFilter, tickets],
+  );
+  const ticketPagination = usePortalPagination(filteredTickets);
+
   return (
     <div className="space-y-8">
-      <div>
-        <h1 className="text-3xl font-bold text-slate-900">Maintenance Requests</h1>
-        <p className="text-slate-500 mt-1">Report issues in your unit and track the response from your landlord.</p>
-      </div>
+      <PortalSectionBanner
+        eyebrow="Tenancy"
+        title="Maintenance requests"
+        description="Report an issue in your unit, attach supporting photos, and follow updates from your property team."
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
         {/* ── Submit Form ── */}
@@ -254,17 +272,39 @@ export default function TenantMaintenance() {
 
         {/* ── Ticket History ── */}
         <div className="space-y-4">
-          <h2 className="text-lg font-bold text-slate-900">Your Requests</h2>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <h2 className="text-lg font-bold text-slate-900">Your Requests</h2>
+            <div className="flex flex-wrap gap-2">
+              <label className="grid gap-1 text-xs font-medium text-slate-600">
+                Status
+                <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                  <option value="all">All statuses</option>
+                  {Array.from(new Set(tickets.map((ticket) => ticket.status))).sort().map((status) => (
+                    <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="grid gap-1 text-xs font-medium text-slate-600">
+                Category
+                <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                  <option value="all">All categories</option>
+                  {Array.from(new Set(tickets.map((ticket) => ticket.category))).sort().map((category) => (
+                    <option key={category} value={category}>{category.replaceAll('_', ' ')}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </div>
           {loading ? (
-            <div className="text-slate-500 text-sm">Loading tickets...</div>
+            <PortalLoading label="Loading your maintenance requests" rows={3} />
           ) : loadError ? (
             <div className="text-sm text-red-600">{loadError}</div>
-          ) : tickets.length === 0 ? (
+          ) : filteredTickets.length === 0 ? (
             <div className="text-center p-10 bg-slate-50 border border-slate-200 rounded-xl text-slate-400 text-sm">
-              {loadError || 'No maintenance requests yet.'}
+              {tickets.length ? 'No requests match the selected filters.' : 'No maintenance requests yet.'}
             </div>
           ) : (
-            tickets.map((ticket) => {
+            ticketPagination.pageRecords.map((ticket) => {
               const statusInfo = getStatusInfo(ticket.status);
               const isExpanded = expandedTicket === ticket.id;
               const ticketComments = comments[ticket.id] || [];
@@ -372,6 +412,16 @@ export default function TenantMaintenance() {
                 </div>
               );
             })
+          )}
+          {!loading && !loadError && filteredTickets.length > 0 && (
+            <PortalPagination
+              page={ticketPagination.page}
+              pageCount={ticketPagination.pageCount}
+              pageSize={ticketPagination.pageSize}
+              total={filteredTickets.length}
+              onPageChange={ticketPagination.setPage}
+              onPageSizeChange={ticketPagination.setPageSize}
+            />
           )}
         </div>
       </div>

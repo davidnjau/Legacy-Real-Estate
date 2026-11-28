@@ -313,70 +313,8 @@ def _queue_staff_role_added_sms(user, agency, role_names, actor, request):
     )
 
 
-def _send_landlord_activation_email(user, challenge_id, code, *, link_existing_account=False):
-    if not settings.PUBLIC_SITE_URL:
-        raise ImproperlyConfigured(
-            "PUBLIC_SITE_URL must be configured for landlord activation."
-        )
-    _send_staff_activation_email(
-        user,
-        challenge_id,
-        code,
-        portal_name="landlord portal",
-        activation_path="activate-landlord",
-        contact="your Property Officer",
-        link_existing_account=link_existing_account,
-        lifetime_minutes=48 * 60,
-    )
-
-
-def _send_landlord_activation_email_if_configured(
-    request,
-    landlord,
-    user,
-    challenge,
-    code,
-):
-    if not email_delivery_is_configured():
-        record_audit_event(
-            request,
-            "landlord.portal_activation_email_failed",
-            "Landlord",
-            new_values={
-                "landlord_id": landlord.pk,
-                "user_id": user.pk,
-                "error_type": "EmailNotConfigured",
-            },
-        )
-        return False
-    try:
-        _send_landlord_activation_email(
-            user,
-            challenge.pk,
-            code,
-            link_existing_account=challenge.existing_user_id is not None,
-        )
-    except (ImproperlyConfigured, RuntimeError, smtplib.SMTPException, OSError) as mail_error:
-        record_audit_event(
-            request,
-            "landlord.portal_activation_email_failed",
-            "Landlord",
-            new_values={
-                "landlord_id": landlord.pk,
-                "user_id": user.pk,
-                "error_type": type(mail_error).__name__,
-            },
-        )
-        return False
-    return True
-
-
-def _landlord_activation_delivery_warning(email_sent, sms_queued):
-    if sms_queued and not email_sent:
-        return "The activation email could not be sent. The SMS code can still be used."
-    if email_sent and not sms_queued:
-        return "The activation SMS could not be queued. Use the activation link and code in the email."
-    return ""
+def _landlord_activation_delivery_warning(sms_queued):
+    return "" if sms_queued else "The activation SMS could not be queued. Please retry the invitation."
 
 
 def _queue_landlord_activation_sms(request, landlord, challenge, code):
@@ -384,10 +322,7 @@ def _queue_landlord_activation_sms(request, landlord, challenge, code):
         raise ImproperlyConfigured(
             "PUBLIC_SITE_URL must be configured for landlord activation."
         )
-    activation_url = (
-        f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate-landlord"
-        f"?challenge_id={challenge.pk}&phone={landlord.phone}&code={code}"
-    )
+    activation_url = f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate"
     queue_template_sms(
         landlord.phone,
         "landlord_activation",
@@ -1376,7 +1311,9 @@ def _landlord_property_payload(property_obj):
     return payload
 
 
-def _landlord_property_detail_payloads(properties, landlord):
+def _landlord_property_detail_payloads(
+    properties, landlord, period_start, period_end
+):
     properties = list(properties)
     property_ids = [property_obj.pk for property_obj in properties]
     if not property_ids:
@@ -1393,49 +1330,58 @@ def _landlord_property_detail_payloads(properties, landlord):
     active_tenancies = list(
         Tenancy.objects.filter(
             unit_id__in=unit_ids,
-            status=Tenancy.STATUS_ACTIVE,
-            start_date__lte=today,
+            start_date__lte=period_end,
         )
-        .filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+        .exclude(status=Tenancy.STATUS_CANCELLED)
+        .filter(Q(end_date__isnull=True) | Q(end_date__gte=period_start))
         .select_related("tenant")
-        .order_by("unit_id", "-start_date", "-id")
+        .order_by("unit_id", "start_date", "id")
     )
-    tenancy_by_unit = {}
+    tenancies_by_unit = {}
     for tenancy in active_tenancies:
-        tenancy_by_unit.setdefault(tenancy.unit_id, tenancy)
+        tenancies_by_unit.setdefault(tenancy.unit_id, []).append(tenancy)
 
     rent_charges = (
         UnitCharge.objects.filter(
             unit_id__in=unit_ids,
             charge_type=UnitCharge.CHARGE_RENT,
-            effective_from__lte=today,
+            effective_from__lte=period_start,
         )
-        .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=today))
+        .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=period_start))
         .order_by("unit_id", "-effective_from", "-id")
     )
     rent_by_unit = {}
     for charge in rent_charges:
         rent_by_unit.setdefault(charge.unit_id, charge.amount)
 
-    balance_by_unit = {}
     tenancy_ids = [tenancy.pk for tenancy in active_tenancies]
+    invoices_by_tenancy = {}
+    summary_by_property = {
+        property_id: {
+            "invoiced": Decimal("0.00"),
+            "move_in_invoiced": Decimal("0.00"),
+            "paid": Decimal("0.00"),
+            "waived": Decimal("0.00"),
+            "balance": Decimal("0.00"),
+            "expenses": Decimal("0.00"),
+        }
+        for property_id in property_ids
+    }
     if tenancy_ids:
         invoices = list(
             Invoice.objects.filter(
                 tenancy_id__in=tenancy_ids,
                 status=Invoice.STATUS_ISSUED,
+                period_start__range=(period_start, period_end),
             )
             .select_related("branch__arrears_policy", "tenancy__unit")
+            .prefetch_related("lines")
             .order_by("id")
         )
         invoice_ids = [invoice.pk for invoice in invoices]
         allocations_by_invoice = {
             row["invoice_id"]: row["total"] or Decimal("0.00")
-            for row in PaymentAllocation.objects.filter(
-                invoice_id__in=invoice_ids,
-                created_at__date__lte=today,
-                payment__received_at__date__lte=today,
-            )
+            for row in PaymentAllocation.objects.filter(invoice_id__in=invoice_ids)
             .exclude(
                 payment__instrument_status__in=(
                     Payment.INSTRUMENT_PENDING,
@@ -1447,27 +1393,55 @@ def _landlord_property_detail_payloads(properties, landlord):
         }
         waivers_by_invoice = {
             row["invoice_id"]: row["total"] or Decimal("0.00")
-            for row in ArrearsWaiver.objects.filter(
-                invoice_id__in=invoice_ids,
-                approved_at__date__lte=today,
-            )
+            for row in ArrearsWaiver.objects.filter(invoice_id__in=invoice_ids)
             .values("invoice_id")
             .annotate(total=Sum("amount"))
         }
         for invoice in invoices:
-            balance_by_unit[invoice.tenancy.unit_id] = (
-                balance_by_unit.get(invoice.tenancy.unit_id, Decimal("0.00"))
-                + invoice_arrears(
-                    invoice,
-                    today,
-                    allocated_amount=allocations_by_invoice.get(
-                        invoice.pk, Decimal("0.00")
-                    ),
-                    waiver_amount=waivers_by_invoice.get(
-                        invoice.pk, Decimal("0.00")
-                    ),
-                )["total_due"]
+            paid = allocations_by_invoice.get(invoice.pk, Decimal("0.00"))
+            waived = waivers_by_invoice.get(invoice.pk, Decimal("0.00"))
+            balance = max(invoice.total - paid - waived, Decimal("0.00"))
+            property_summary = summary_by_property[invoice.tenancy.unit.property_id]
+            property_summary["invoiced"] += invoice.total
+            property_summary["paid"] += paid
+            property_summary["waived"] += waived
+            property_summary["balance"] += balance
+            is_move_in = any(
+                isinstance(line.metadata, dict) and "move_in_charge_id" in line.metadata
+                for line in invoice.lines.all()
             )
+            if is_move_in:
+                property_summary["move_in_invoiced"] += invoice.total
+            invoice_payment_status = (
+                "fully_paid"
+                if balance == 0
+                else "partially_paid"
+                if paid > 0 or waived > 0
+                else "not_paid"
+            )
+            invoices_by_tenancy.setdefault(invoice.tenancy_id, []).append(
+                {
+                    "id": invoice.pk,
+                    "number": invoice.number,
+                    "period_start": invoice.period_start.isoformat(),
+                    "period_end": invoice.period_end.isoformat(),
+                    "total": str(invoice.total),
+                    "paid": str(paid),
+                    "waived": str(waived),
+                    "balance": str(balance),
+                    "is_move_in": is_move_in,
+                    "payment_status": invoice_payment_status,
+                }
+            )
+
+    expense_totals = PropertyExpense.objects.filter(
+        property_id__in=property_ids,
+        status=PropertyExpense.STATUS_APPROVED,
+        effective_from__range=(period_start, period_end),
+        approved_at__date__lte=period_end,
+    ).values("property_id").annotate(total=Sum("amount"))
+    for row in expense_totals:
+        summary_by_property[row["property_id"]]["expenses"] = row["total"] or Decimal("0.00")
 
     caretakers_by_property = {}
     caretaker_assignments = (
@@ -1561,10 +1535,51 @@ def _landlord_property_detail_payloads(properties, landlord):
     agreement_payload = _agreement_payload(agreement) if agreement else None
     units_by_property = {}
     for unit in units:
-        tenancy = tenancy_by_unit.get(unit.pk)
+        unit_tenancies = tenancies_by_unit.get(unit.pk, [])
         rent = rent_by_unit.get(unit.pk)
         if rent is None and unit.unit_type_definition_id:
             rent = unit.unit_type_definition.monthly_rent
+        tenancy_records = []
+        for tenancy in unit_tenancies:
+            tenancy_invoices = invoices_by_tenancy.get(tenancy.pk, [])
+            invoiced = sum(
+                (Decimal(invoice["total"]) for invoice in tenancy_invoices),
+                Decimal("0.00"),
+            )
+            paid = sum(
+                (Decimal(invoice["paid"]) for invoice in tenancy_invoices),
+                Decimal("0.00"),
+            )
+            waived = sum(
+                (Decimal(invoice["waived"]) for invoice in tenancy_invoices),
+                Decimal("0.00"),
+            )
+            balance = sum(
+                (Decimal(invoice["balance"]) for invoice in tenancy_invoices),
+                Decimal("0.00"),
+            )
+            tenancy_records.append(
+                {
+                    "id": tenancy.pk,
+                    "tenant_name": tenancy.tenant.name,
+                    "tenancy_type": tenancy.tenancy_type,
+                    "start_date": tenancy.start_date.isoformat(),
+                    "end_date": tenancy.end_date.isoformat() if tenancy.end_date else None,
+                    "status": tenancy.status,
+                    "invoiced": str(invoiced),
+                    "paid": str(paid),
+                    "waived": str(waived),
+                    "balance": str(balance),
+                    "payment_status": (
+                        "not_paid"
+                        if not tenancy_invoices or (balance > 0 and paid == 0 and waived == 0)
+                        else "fully_paid"
+                        if balance == 0
+                        else "partially_paid"
+                    ),
+                    "invoices": tenancy_invoices,
+                }
+            )
         units_by_property.setdefault(unit.property_id, []).append(
             {
                 "id": unit.pk,
@@ -1572,8 +1587,14 @@ def _landlord_property_detail_payloads(properties, landlord):
                 "unit_type": unit.unit_type,
                 "monthly_rent": str(rent) if rent is not None else None,
                 "status": unit.status,
-                "tenant_name": tenancy.tenant.name if tenancy else None,
-                "balance": str(balance_by_unit.get(unit.pk, Decimal("0.00"))),
+                "tenant_name": tenancy_records[0]["tenant_name"] if tenancy_records else None,
+                "balance": str(
+                    sum(
+                        (Decimal(tenancy["balance"]) for tenancy in tenancy_records),
+                        Decimal("0.00"),
+                    )
+                ),
+                "tenancies": tenancy_records,
             }
         )
 
@@ -1584,6 +1605,7 @@ def _landlord_property_detail_payloads(properties, landlord):
                 "id": property_obj.pk,
                 "branch_id": property_obj.branch_id,
                 "branch_name": property_obj.branch.name,
+                "landlord_name": property_obj.landlord.name if property_obj.landlord_id else None,
                 "name": property_obj.name,
                 "property_type": property_obj.property_type,
                 "location": property_obj.location,
@@ -1592,6 +1614,10 @@ def _landlord_property_detail_payloads(properties, landlord):
                 "management_agreement": agreement_payload,
                 "caretakers": caretakers_by_property.get(property_obj.pk, []),
                 "units": units_by_property.get(property_obj.pk, []),
+                "summary": {
+                    key: str(value)
+                    for key, value in summary_by_property[property_obj.pk].items()
+                },
                 "inspection_reports": inspection_reports_by_property.get(
                     property_obj.pk, []
                 ),
@@ -5988,14 +6014,18 @@ def _agreement_pdf(tenancy, package):
     return _branded_pdf(pages)
 
 
-def _payment_receipt_pdf(tenancy, invoice, payment, receipt):
+def _payment_receipt_pdf(tenancy, invoice, payment, receipt, *, is_move_in=True):
     property_obj, branch, agency_name = _property_document_context(tenancy)
     currency = property_obj.currency_code
     commands = []
     _pdf_header(commands, "PAYMENT RECEIPT", receipt.number, agency_name)
 
     is_settled = receipt.balance_after <= 0
-    status_text = "MOVE-IN SETTLED" if is_settled else "PAYMENT RECEIVED"
+    status_text = (
+        "MOVE-IN SETTLED"
+        if is_move_in and is_settled
+        else "PAYMENT RECEIVED"
+    )
     status_color = _PDF_GREEN if is_settled else _PDF_GOLD
     _pdf_rect(commands, 40, 664, 532, 25, _PDF_PALE)
     _pdf_rect(commands, 40, 664, 4, 25, status_color)
@@ -6047,7 +6077,7 @@ def _payment_receipt_pdf(tenancy, invoice, payment, receipt):
             ("Property", property_obj.name),
             ("Branch", f"{branch.name}, {branch.town}"),
             ("Address", address),
-            ("Invoice", invoice.number),
+            ("Invoice", invoice.number if invoice else "Account payment"),
         ],
     )
 
@@ -6061,7 +6091,11 @@ def _payment_receipt_pdf(tenancy, invoice, payment, receipt):
         ),
         (
             "Invoice period",
-            f"{invoice.period_start:%d %b %Y} to {invoice.period_end:%d %b %Y}",
+            (
+                f"{invoice.period_start:%d %b %Y} to {invoice.period_end:%d %b %Y}"
+                if invoice
+                else "Tenant account"
+            ),
         ),
     )
     y = 375
@@ -6087,7 +6121,11 @@ def _payment_receipt_pdf(tenancy, invoice, payment, receipt):
         commands,
         40,
         177,
-        "This receipt confirms payment recorded against the move-in invoice shown above.",
+        (
+            "This receipt confirms payment recorded against the move-in invoice shown above."
+            if is_move_in
+            else "This receipt confirms payment recorded against the tenant account."
+        ),
         size=8,
         color=_PDF_MUTED,
     )
@@ -7853,6 +7891,131 @@ def _tenant_portal_error(request):
     return None
 
 
+def _tenancy_deposit_breakdown(tenancy, settlement=None, billing_settings=None):
+    unit = tenancy.unit
+    property_obj = unit.property
+    unit_type = unit.unit_type_definition if unit.unit_type_definition_id else None
+    if billing_settings is None:
+        billing_settings = PropertyBillingSettings.objects.filter(
+            property_id=property_obj.pk
+        ).first()
+
+    configured_security = (
+        unit_type.security_deposit
+        if unit_type and unit_type.security_deposit > 0
+        else property_obj.security_deposit
+    )
+    if configured_security <= 0 and billing_settings:
+        configured_security = billing_settings.universal_security_deposit
+    security_deposit = (
+        settlement.deposit_amount
+        if settlement and settlement.deposit_amount > 0
+        else configured_security
+    )
+
+    utility_deposits = []
+    if settlement and isinstance(settlement.utility_deposits, list):
+        for item in settlement.utility_deposits:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            try:
+                amount = Decimal(str(item.get("amount", "0")))
+            except (InvalidOperation, TypeError, ValueError):
+                continue
+            if amount <= 0:
+                continue
+            utility_type = str(item.get("utility_type") or "").strip().lower()
+            if not utility_type and "water" in str(item["name"]).lower():
+                utility_type = PropertyUnitTypeUtility.UTILITY_WATER
+            utility_deposits.append(
+                {
+                    "name": str(item["name"]).strip(),
+                    "amount": amount,
+                    "utility_type": utility_type or PropertyUnitTypeUtility.UTILITY_OTHER,
+                }
+            )
+
+    if not utility_deposits and unit_type:
+        utility_deposits = [
+            {
+                "name": utility.name,
+                "amount": utility.deposit_amount,
+                "utility_type": utility.utility_type,
+            }
+            for utility in unit_type.utilities.all()
+            if utility.deposit_amount is not None and utility.deposit_amount > 0
+        ]
+
+    if settlement and not utility_deposits:
+        if settlement.water_deposit_amount > 0:
+            utility_deposits.append(
+                {
+                    "name": "Water deposit",
+                    "amount": settlement.water_deposit_amount,
+                    "utility_type": PropertyUnitTypeUtility.UTILITY_WATER,
+                }
+            )
+        if settlement.utility_deposit_amount > 0:
+            utility_deposits.append(
+                {
+                    "name": "Utility deposits",
+                    "amount": settlement.utility_deposit_amount,
+                    "utility_type": PropertyUnitTypeUtility.UTILITY_OTHER,
+                }
+            )
+
+    has_water_deposit = any(
+        item["utility_type"] == PropertyUnitTypeUtility.UTILITY_WATER
+        or "water" in item["name"].lower()
+        for item in utility_deposits
+    )
+    settlement_water_deposit = (
+        settlement.water_deposit_amount
+        if settlement and settlement.water_deposit_amount > 0
+        else Decimal("0.00")
+    )
+    if settlement_water_deposit and not has_water_deposit:
+        utility_deposits.append(
+            {
+                "name": "Water deposit",
+                "amount": settlement_water_deposit,
+                "utility_type": PropertyUnitTypeUtility.UTILITY_WATER,
+            }
+        )
+        has_water_deposit = True
+
+    if not has_water_deposit and not (
+        settlement
+        and (settlement.water_deposit_amount > 0 or settlement.utility_deposit_amount > 0)
+    ):
+        configured_water_deposit = property_obj.water_deposit
+        if billing_settings and billing_settings.universal_water_deposit > 0:
+            configured_water_deposit = billing_settings.universal_water_deposit
+        if configured_water_deposit > 0:
+            utility_deposits.append(
+                {
+                    "name": "Water deposit",
+                    "amount": configured_water_deposit,
+                    "utility_type": PropertyUnitTypeUtility.UTILITY_WATER,
+                }
+            )
+
+    water_deposit = sum(
+        (
+            item["amount"]
+            for item in utility_deposits
+            if item["utility_type"] == PropertyUnitTypeUtility.UTILITY_WATER
+            or "water" in item["name"].lower()
+        ),
+        Decimal("0.00"),
+    )
+    return {
+        "security_deposit": security_deposit,
+        "water_deposit": water_deposit,
+        "utility_deposits": utility_deposits,
+    }
+
+
 @require_http_methods(["GET", "PATCH"])
 def tenant_portal_profile(request):
     error = _tenant_portal_error(request)
@@ -7871,17 +8034,23 @@ def tenant_portal_profile(request):
         .order_by("-start_date", "-id")
         .first()
     )
-    settlement = MoveInSettlement.objects.filter(tenant=tenant).order_by("-created_at", "-id").first()
+    settlement_query = MoveInSettlement.objects.filter(tenant=tenant)
+    if tenancy:
+        settlement_query = settlement_query.filter(unit_id=tenancy.unit_id)
+    settlement = settlement_query.order_by("-created_at", "-id").first()
     if request.method == "GET":
         deposit = None
         if tenancy:
             deposit = DepositAccount.objects.filter(tenancy=tenancy).first()
-        configured_deposit = (
-            settlement.deposit_amount
-            if settlement
-            else (deposit.target_amount if deposit else Decimal("0.00"))
+        deposit_breakdown = (
+            _tenancy_deposit_breakdown(tenancy, settlement)
+            if tenancy
+            else {
+                "security_deposit": deposit.target_amount if deposit else Decimal("0.00"),
+                "water_deposit": Decimal("0.00"),
+                "utility_deposits": [],
+            }
         )
-        water_deposit = settlement.water_deposit_amount if settlement else Decimal("0.00")
         unit = tenancy.unit if tenancy else None
         return JsonResponse(
             {
@@ -7890,9 +8059,17 @@ def tenant_portal_profile(request):
                     "email": request.user.email or tenant.email,
                     "phone": tenant.phone,
                     "moveInDate": tenancy.start_date.isoformat() if tenancy else None,
-                    "securityDeposit": float(configured_deposit),
-                    "waterDeposit": float(water_deposit),
-                    "deposit": float(configured_deposit),
+                    "securityDeposit": float(deposit_breakdown["security_deposit"]),
+                    "waterDeposit": float(deposit_breakdown["water_deposit"]),
+                    "utilityDeposits": [
+                        {
+                            "name": item["name"],
+                            "amount": float(item["amount"]),
+                            "utilityType": item["utility_type"],
+                        }
+                        for item in deposit_breakdown["utility_deposits"]
+                    ],
+                    "deposit": float(deposit_breakdown["security_deposit"]),
                     "unitCode": unit.code if unit else None,
                     "floor": unit.floor.name if unit and unit.floor else None,
                 }
@@ -8704,16 +8881,8 @@ def property_officer_landlords(request):
     except (IntegrityError, ValidationError) as validation_error:
         return _problem(400, "Invalid landlord", str(validation_error), "invalid-landlord")
 
-    activation_email_sent = False
     activation_sms_queued = False
     if challenge and activation_code:
-        activation_email_sent = _send_landlord_activation_email_if_configured(
-            request,
-            landlord,
-            user,
-            challenge,
-            activation_code,
-        )
         try:
             _queue_landlord_activation_sms(
                 request,
@@ -8740,11 +8909,11 @@ def property_officer_landlords(request):
                 "Landlord",
                 new_values={"landlord_id": landlord.pk, "user_id": user.pk},
             )
-        if not activation_email_sent and not activation_sms_queued:
+        if not activation_sms_queued:
             challenge.delete()
             return JsonResponse(
                 {
-                    "detail": "The landlord account was created, but neither activation email nor SMS could be sent. Retry the invitation from this page.",
+                    "detail": "The landlord account was created, but its activation SMS could not be queued. Retry the invitation from this page.",
                     "landlord": _landlord_portal_account_payload(landlord),
                     "activation_email_sent": False,
                     "activation_sms_queued": False,
@@ -8757,9 +8926,8 @@ def property_officer_landlords(request):
                 landlord,
             ),
             "activation_sms_queued": activation_sms_queued,
-            "activation_email_sent": activation_email_sent,
+            "activation_email_sent": False,
             "delivery_warning": _landlord_activation_delivery_warning(
-                activation_email_sent,
                 activation_sms_queued,
             ),
             "existing_account_link": existing_account_user is not None,
@@ -8845,13 +9013,6 @@ def resend_landlord_activation(request, landlord_id):
         landlord,
         existing_user=existing_user,
     )
-    activation_email_sent = _send_landlord_activation_email_if_configured(
-        request,
-        landlord,
-        existing_user or landlord.portal_user,
-        challenge,
-        code,
-    )
     activation_sms_queued = False
     try:
         _queue_landlord_activation_sms(request, landlord, challenge, code)
@@ -8867,21 +9028,17 @@ def resend_landlord_activation(request, landlord_id):
                 "error_type": type(sms_error).__name__,
             },
         )
-    if not activation_email_sent and not activation_sms_queued:
+    if not activation_sms_queued:
         challenge.delete()
         return _problem(
             503,
             "Activation unavailable",
-            "Neither the activation email nor SMS could be sent. Retry the invitation.",
+            "The activation SMS could not be queued. Retry the invitation.",
             "activation-delivery-failed",
         )
     record_audit_event(
         request,
-        (
-            "landlord.portal_activation_sms_resent"
-            if activation_sms_queued
-            else "landlord.portal_activation_email_resent"
-        ),
+        "landlord.portal_activation_sms_resent",
         "Landlord",
         new_values={
             "landlord_id": landlord.pk,
@@ -8891,9 +9048,8 @@ def resend_landlord_activation(request, landlord_id):
     return JsonResponse(
         {
             "activation_sms_queued": activation_sms_queued,
-            "activation_email_sent": activation_email_sent,
+            "activation_email_sent": False,
             "delivery_warning": _landlord_activation_delivery_warning(
-                activation_email_sent,
                 activation_sms_queued,
             ),
         }
@@ -8933,6 +9089,90 @@ def landlord_activation_context(request):
 
 
 @require_POST
+def verify_landlord_activation_code(request):
+    body = _json_body(request)
+    if body is None:
+        return _problem(400, "Invalid request", "Expected a JSON object.", "invalid-request")
+    challenge_id = body.get("challenge_id")
+    phone = body.get("phone")
+    code = body.get("code")
+    if not isinstance(code, str) or not code.isascii() or not re.fullmatch(r"\d{6}", code):
+        return _problem(400, "Invalid request", "A six-digit activation code is required.", "invalid-request")
+    if challenge_id is not None and (
+        not isinstance(challenge_id, str) or not challenge_id.strip()
+    ):
+        return _problem(400, "Invalid request", "The activation code is invalid.", "invalid-request")
+    normalized_phone = None
+    if phone is not None:
+        if not isinstance(phone, str) or not phone.strip():
+            return _problem(400, "Invalid request", "Enter the phone number used during onboarding.", "invalid-request")
+        try:
+            normalized_phone = _normalize_ke_phone(phone)
+        except ValueError as exc:
+            return _problem(400, "Invalid phone", str(exc), "invalid-phone")
+    if not challenge_id and normalized_phone is None:
+        return _problem(400, "Invalid request", "The phone number used during onboarding is required.", "invalid-request")
+
+    challenge_query = LandlordActivationChallenge.objects.select_for_update(
+        of=("self",)
+    ).select_related(
+        "landlord__portal_user",
+        "landlord__branch__agency",
+        "existing_user",
+    )
+    with transaction.atomic():
+        try:
+            challenge = (
+                challenge_query.get(pk=challenge_id)
+                if challenge_id
+                else challenge_query.filter(
+                    landlord__phone=normalized_phone
+                ).order_by("-created_at").first()
+            )
+        except (LandlordActivationChallenge.DoesNotExist, ValueError, ValidationError):
+            challenge = None
+        if challenge is None or (
+            normalized_phone is not None
+            and challenge.landlord.phone != normalized_phone
+        ):
+            return _problem(400, "Invalid activation", "The activation code is invalid.", "invalid-activation")
+        if challenge.existing_user_id:
+            if (
+                challenge.landlord.portal_user_id is not None
+                or not challenge.existing_user.is_active
+                or challenge.landlord.email.strip().casefold()
+                != (challenge.existing_user.email or "").strip().casefold()
+            ):
+                return _problem(409, "Account unavailable", "This account link is no longer available.", "account-unavailable")
+        elif (
+            challenge.landlord.portal_user_id is None
+            or challenge.landlord.portal_user is None
+            or challenge.landlord.portal_user.is_active
+        ):
+            return _problem(400, "Invalid activation", "The landlord activation is invalid.", "invalid-activation")
+        if challenge.is_expired() or challenge.attempts >= settings.AUTH_MFA_MAX_ATTEMPTS:
+            challenge.delete()
+            return _problem(400, "Activation expired", "This activation code has expired. Ask the Property Officer to resend it.", "activation-expired")
+        if not check_password(code, challenge.code_hash):
+            challenge.attempts += 1
+            if challenge.attempts >= settings.AUTH_MFA_MAX_ATTEMPTS:
+                challenge.delete()
+            else:
+                challenge.save(update_fields=["attempts"])
+            return _problem(400, "Invalid code", "The activation code is invalid.", "invalid-activation")
+
+    return JsonResponse(
+        {
+            "account_type": "landlord",
+            "full_name": challenge.landlord.name,
+            "identity_required": False,
+            "identity_confirmation_required": challenge.existing_user_id is not None,
+            "existing_account": challenge.existing_user_id is not None,
+        }
+    )
+
+
+@require_POST
 def activate_landlord(request):
     body = _json_body(request)
     if body is None:
@@ -8950,7 +9190,7 @@ def activate_landlord(request):
     if challenge_id is not None and (
         not isinstance(challenge_id, str) or not challenge_id.strip()
     ):
-        return _problem(400, "Invalid request", "The activation link is invalid.", "invalid-request")
+        return _problem(400, "Invalid request", "The activation code is invalid.", "invalid-request")
     normalized_phone = None
     if phone is not None:
         if not isinstance(phone, str) or not phone.strip():
@@ -8963,7 +9203,7 @@ def activate_landlord(request):
         return _problem(
             400,
             "Invalid request",
-            "A landlord activation link or the phone number used during onboarding is required.",
+            "The phone number used during onboarding is required.",
             "invalid-request",
         )
 
@@ -10128,6 +10368,36 @@ def list_landlord_properties(request):
             return _problem(400, "Invalid property", "The property or recurring charges conflict with existing records.", "invalid-property")
         return JsonResponse({"property": _landlord_property_payload(property_obj)})
 
+    today = timezone.localdate()
+    month_value = request.GET.get("month", "")
+    if month_value:
+        try:
+            period_start = datetime.strptime(month_value, "%Y-%m").date()
+        except ValueError:
+            return _problem(
+                400,
+                "Invalid month",
+                "month must use YYYY-MM format.",
+                "invalid-month",
+            )
+        if period_start.strftime("%Y-%m") != month_value:
+            return _problem(
+                400,
+                "Invalid month",
+                "month must use YYYY-MM format.",
+                "invalid-month",
+            )
+    else:
+        period_start = today.replace(day=1)
+    if period_start > today.replace(day=1):
+        return _problem(
+            400,
+            "Invalid month",
+            "Future months are not available.",
+            "invalid-month",
+        )
+    period_end = month_end(period_start)
+
     property_ids = list(properties.values_list("pk", flat=True))
     active_property_id = request.user.profile.active_property_id
     if active_property_id not in property_ids:
@@ -10138,8 +10408,13 @@ def list_landlord_properties(request):
     )
     details_by_property = {
         item["id"]: item
-        for item in _landlord_property_detail_payloads(property_records, landlord)
-    } if landlord is not None else {}
+        for item in _landlord_property_detail_payloads(
+            property_records,
+            landlord,
+            period_start,
+            period_end,
+        )
+    }
     payload = []
     for property_obj in property_records:
         item = _landlord_property_payload(property_obj)
@@ -10151,7 +10426,72 @@ def list_landlord_properties(request):
         "LandlordPropertyList",
         new_values={"property_count": len(payload)},
     )
-    return JsonResponse({"properties": payload, "activePropertyId": active_property_id})
+    return JsonResponse(
+        {
+            "properties": payload,
+            "activePropertyId": active_property_id,
+            "period": {
+                "from": period_start.isoformat(),
+                "to": period_end.isoformat(),
+            },
+        }
+    )
+
+
+@require_GET
+def landlord_property_profile(request, property_id):
+    error = _landlord_portal_error(request)
+    if error:
+        return error
+
+    property_obj = (
+        _landlord_portal_properties(request.user)
+        .select_related("branch", "landlord")
+        .prefetch_related("recurring_charges", "caretaker_assignments")
+        .filter(pk=property_id)
+        .first()
+    )
+    if property_obj is None:
+        return _problem(
+            404,
+            "Property not found",
+            "The property is not linked to this landlord account.",
+            "property-not-found",
+        )
+
+    today = timezone.localdate()
+    month_value = request.GET.get("month", "")
+    if month_value:
+        try:
+            period_start = datetime.strptime(month_value, "%Y-%m").date()
+        except ValueError:
+            return _problem(400, "Invalid month", "month must use YYYY-MM format.", "invalid-month")
+        if period_start.strftime("%Y-%m") != month_value:
+            return _problem(400, "Invalid month", "month must use YYYY-MM format.", "invalid-month")
+    else:
+        period_start = today.replace(day=1)
+    if period_start > today.replace(day=1):
+        return _problem(400, "Invalid month", "Future months are not available.", "invalid-month")
+    period_end = month_end(period_start)
+
+    payload = _landlord_property_payload(property_obj)
+    details = _landlord_property_detail_payloads(
+        [property_obj],
+        property_obj.landlord,
+        period_start,
+        period_end,
+    )
+    if details:
+        payload.update(details[0])
+    return JsonResponse(
+        {
+            "property": payload,
+            "period": {
+                "start": period_start.isoformat(),
+                "end": period_end.isoformat(),
+            },
+        }
+    )
 
 
 @require_http_methods(["GET", "PATCH"])
@@ -11044,11 +11384,11 @@ def _send_move_in_activation(
         or settlement.total_paid < settlement.total_required
         or settlement.deposit_paid_amount < settlement.deposit_total
     ):
-        return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending an activation link.", "activation-not-ready")
+        return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending the activation code.", "activation-not-ready")
     if not settlement.tenant_email or not settlement.expected_move_in_date:
         return _problem(409, "Activation unavailable", "A tenant email and expected move-in date are required.", "activation-details-required")
     if not settings.PUBLIC_SITE_URL:
-        return _problem(503, "Activation unavailable", "PUBLIC_SITE_URL must be configured before issuing tenant activation links.", "activation-url-not-configured")
+        return _problem(503, "Activation unavailable", "PUBLIC_SITE_URL must be configured before sending the activation SMS and shared activation-page URL.", "activation-url-not-configured")
 
     user_model = get_user_model()
     actor = actor or request.user
@@ -11077,7 +11417,7 @@ def _send_move_in_activation(
                 or locked.outstanding_balance > 0
                 or locked.deposit_paid_amount < locked.deposit_total
             ):
-                return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending an activation link.", "activation-not-ready")
+                return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending the activation code.", "activation-not-ready")
             if locked.activation_sms_queued_at and not force:
                 tenancy = Tenancy.objects.filter(
                     tenant=locked.tenant,
@@ -11504,10 +11844,7 @@ def _send_move_in_activation(
                 "expires_at": challenge.expires_at.isoformat(),
             },
         )
-        activation_url = (
-            f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate"
-            f"?phone={locked.tenant_phone}&unit={locked.unit.code}&code={activation_code}"
-        )
+        activation_url = f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate"
         try:
             queue_template_sms(
                 locked.tenant_phone,
@@ -13051,22 +13388,63 @@ def landlord_statement(request):
     )
     property_ids = [property_obj.pk for property_obj in portfolio_properties]
     deposit_property_ids = [property_id] if property_id is not None else property_ids
-    trust_deposits = [
-        {
-            "id": account.pk,
-            "property_id": account.tenancy.unit.property_id,
-            "property": account.tenancy.unit.property.name,
-            "unit_code": account.tenancy.unit.code,
-            "tenant_name": account.tenancy.tenant.name,
-            "balance": str(account.balance),
-            "target_amount": str(account.target_amount),
-        }
-        for account in DepositAccount.objects.filter(
+    deposit_accounts = list(
+        DepositAccount.objects.filter(
             tenancy__unit__property_id__in=deposit_property_ids
         )
-        .select_related("tenancy__unit__property", "tenancy__tenant")
+        .select_related(
+            "tenancy__tenant",
+            "tenancy__unit__property",
+            "tenancy__unit__unit_type_definition",
+        )
+        .prefetch_related("tenancy__unit__unit_type_definition__utilities")
         .order_by("tenancy__unit__property__name", "tenancy__unit__code", "id")
-    ]
+    )
+    deposit_tenants = {account.tenancy.tenant_id for account in deposit_accounts}
+    deposit_units = {account.tenancy.unit_id for account in deposit_accounts}
+    settlements_by_tenancy = {}
+    for move_in_settlement in MoveInSettlement.objects.filter(
+        tenant_id__in=deposit_tenants,
+        unit_id__in=deposit_units,
+    ).order_by("-created_at", "-id"):
+        settlements_by_tenancy.setdefault(
+            (move_in_settlement.tenant_id, move_in_settlement.unit_id),
+            move_in_settlement,
+        )
+    billing_settings_by_property = {
+        settings_record.property_id: settings_record
+        for settings_record in PropertyBillingSettings.objects.filter(
+            property_id__in=deposit_property_ids
+        )
+    }
+    trust_deposits = []
+    for account in deposit_accounts:
+        tenancy = account.tenancy
+        breakdown = _tenancy_deposit_breakdown(
+            tenancy,
+            settlements_by_tenancy.get((tenancy.tenant_id, tenancy.unit_id)),
+            billing_settings_by_property.get(tenancy.unit.property_id),
+        )
+        trust_deposits.append(
+            {
+                "id": account.pk,
+                "property_id": tenancy.unit.property_id,
+                "property": tenancy.unit.property.name,
+                "unit_code": tenancy.unit.code,
+                "tenant_name": tenancy.tenant.name,
+                "balance": str(account.balance),
+                "target_amount": str(account.target_amount),
+                "security_deposit_target": str(breakdown["security_deposit"]),
+                "utility_deposits": [
+                    {
+                        "name": item["name"],
+                        "amount": str(item["amount"]),
+                        "utility_type": item["utility_type"],
+                    }
+                    for item in breakdown["utility_deposits"]
+                ],
+            }
+        )
     trust_deposits_total = sum(
         (Decimal(item["balance"]) for item in trust_deposits), Decimal("0.00")
     )
@@ -15036,6 +15414,7 @@ def submit_caretaker_move_in_handover(request, package_id):
                     "updated_at",
                 ]
             )
+            sync_move_in_occupancy(tenancy.pk)
             checklist_notes = {
                 "Record opening meter readings": json.dumps(normalized_readings),
                 "Inspect and document unit condition": json.dumps(normalized_conditions),
@@ -22590,6 +22969,83 @@ def tenant_move_out_inspection_photo(request, settlement_id, photo_index):
     response = HttpResponse(content, content_type=content_type)
     response["Cache-Control"] = "private, no-store"
     response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@require_GET
+def tenant_payment_receipt_pdf(request, payment_id):
+    tenant, error = _move_out_tenant(request)
+    if error:
+        return error
+    payment = (
+        Payment.objects.filter(pk=payment_id, tenant=tenant)
+        .select_related("tenant")
+        .first()
+    )
+    if payment is None or payment.instrument_status in {
+        Payment.INSTRUMENT_PENDING,
+        Payment.INSTRUMENT_BOUNCED,
+    }:
+        return _problem(
+            404,
+            "Receipt not found",
+            "A confirmed receipt is not available for this payment.",
+            "receipt-not-found",
+        )
+    receipt = Receipt.objects.filter(payment=payment, tenant=tenant).first()
+    if receipt is None:
+        return _problem(
+            404,
+            "Receipt not found",
+            "A receipt has not been issued for this payment.",
+            "receipt-not-found",
+        )
+
+    allocations = list(
+        PaymentAllocation.objects.filter(payment=payment)
+        .select_related(
+            "invoice__tenancy__tenant",
+            "invoice__tenancy__unit__property__branch",
+        )
+        .order_by("id")
+    )
+    invoice = allocations[0].invoice if allocations else None
+    tenancy = (
+        invoice.tenancy
+        if invoice
+        else Tenancy.objects.filter(tenant=tenant)
+        .select_related("tenant", "unit__property__branch")
+        .order_by("-start_date", "-id")
+        .first()
+    )
+    if tenancy is None:
+        return _problem(
+            404,
+            "Receipt context not found",
+            "The tenant's property information is unavailable for this receipt.",
+            "receipt-context-not-found",
+        )
+
+    response = HttpResponse(
+        _payment_receipt_pdf(
+            tenancy,
+            invoice,
+            payment,
+            receipt,
+            is_move_in=False,
+        ),
+        content_type="application/pdf",
+    )
+    filename = re.sub(r"[^A-Za-z0-9._-]", "-", receipt.number)
+    response["Content-Disposition"] = f'attachment; filename="{filename}.pdf"'
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    record_audit_event(
+        request,
+        "tenant_payment_receipt.downloaded",
+        "Receipt",
+        new_values={"receipt_id": receipt.pk, "payment_id": payment.pk},
+    )
     return response
 
 

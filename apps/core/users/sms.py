@@ -39,9 +39,10 @@ SMS_TEMPLATES = {
         "Thank you, {agency_name}."
     ),
     "tenant_activation": (
-        "Hi {tenant_name}, welcome to Legacy Real Estate. To activate your tenant account, "
-        "use code {code} either on WhatsApp (send your National ID then code) "
-        "or visit {activation_url}. Do not share this code with anyone."
+        "Hi {tenant_name}, welcome to Legacy Real Estate. Your activation code is {code}. "
+        "Visit {activation_url} and choose Tenant, or send your National ID/passport to our "
+        "WhatsApp number and reply with this code. It expires in 48 hours. "
+        "Do not share this code with anyone."
     ),
     "tenant_account_linked": (
         "Hi {tenant_name}, your existing Legacy Real Estate account is linked to your "
@@ -52,8 +53,9 @@ SMS_TEMPLATES = {
         "account at {agency_name}. Your existing sign-in details stay the same."
     ),
     "landlord_activation": (
-        "Hi {landlord_name}, activate your Legacy Real Estate landlord account "
-        "at {activation_url} using code {code}. The code expires in 48 hours. "
+        "Hi {landlord_name}, welcome to Legacy Real Estate. Your activation code is {code}. "
+        "Visit {activation_url} and choose Landlord, or send your ID/passport number to our "
+        "WhatsApp number and reply with this code. The code expires in 48 hours. "
         "Do not share this code with anyone."
     ),
     "invoice_reminder": (

@@ -159,10 +159,7 @@ export default function LandlordOnboardingPage() {
       setPropertyId('');
       const deliveryUpdates = [
         payload.activation_sms_queued
-          ? `Activation SMS queued for ${phone.trim()}.`
-          : '',
-        payload.activation_email_sent
-          ? `Activation link and code sent to ${email.trim()}.`
+          ? `Activation code SMS queued for ${phone.trim()}.`
           : '',
       ].filter(Boolean);
       setNotice(
@@ -197,10 +194,7 @@ export default function LandlordOnboardingPage() {
       if (!response.ok) throw new Error(responseError(payload, 'Unable to send the activation SMS.'));
       const deliveryUpdates = [
         payload.activation_sms_queued
-          ? `Activation SMS queued for ${landlord.phone}.`
-          : '',
-        payload.activation_email_sent
-          ? `Activation link and code sent to ${landlord.email}.`
+          ? `Activation code SMS queued for ${landlord.phone}.`
           : '',
       ].filter(Boolean);
       setNotice(deliveryUpdates.join(' '));
@@ -243,7 +237,7 @@ export default function LandlordOnboardingPage() {
             <span className="grid h-10 w-10 place-items-center rounded-xl bg-emerald-50 text-emerald-800"><UserPlus size={19} /></span>
             <div>
               <h2 className="font-bold">Create landlord account</h2>
-              <p className="text-xs text-slate-500">The landlord receives an SMS with their activation link and code.</p>
+              <p className="text-xs text-slate-500">The landlord receives a one-time activation code by SMS and can enter it on the shared activation page or through WhatsApp.</p>
             </div>
           </div>
           <ExistingAccountPicker

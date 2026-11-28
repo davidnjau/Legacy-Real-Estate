@@ -1,7 +1,6 @@
 'use client';
 
 import { usePathname } from 'next/navigation';
-import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
@@ -15,6 +14,14 @@ import {
 import StaffManagement from './StaffManagement';
 import { useDirectorPortal } from './DirectorPortalShell';
 import { PortalLoading, PortalPagination, usePortalPagination } from '../property-officer/PortalUI';
+import {
+  PropertyDetailView,
+  PropertyProfileCard,
+  propertyRuleStatements,
+  type PropertyPeriodSummary,
+  type PropertyProfile,
+  type PropertyUnitRecord,
+} from '../property-officer/PropertyPortfolioViews';
 
 const currency = new Intl.NumberFormat('en-KE', {
   style: 'currency',
@@ -59,36 +66,58 @@ type OverviewData = {
   }[];
 };
 
-type PropertyData = {
-  properties: {
+type UnitTypeProfile = {
+  id: number;
+  name: string;
+  unit_count: number;
+  monthly_rent: string;
+  security_deposit: string;
+  utilities: {
+    name: string;
+    utility_type: string;
+    billing_method: string;
+    fixed_amount: string | null;
+    rate_per_unit: string | null;
+    deposit_amount: string | null;
+  }[];
+};
+
+type DirectorPropertyProfile = {
     id: number;
     name: string;
     property_type: string;
     location: string;
-    address: string;
+    address: string | null;
     branch: { id: number; name: string; town: string };
     landlord: { id: number; name: string } | null;
     unit_count: number;
+    expected_unit_count: number | null;
+    rent_due_day: number;
+    default_unit_type: string;
+    default_rent: string;
+    security_deposit: string;
+    move_in_letting_fee: string;
+    amenities: unknown;
+    house_rules: unknown;
+    default_handover_items: unknown;
+    caretakers: { id: number; name: string; phone: string; email: string }[];
+    unit_types: UnitTypeProfile[];
+};
+
+type PropertyData = {
+  properties: (DirectorPropertyProfile & {
     occupied_count: number;
     occupancy_rate: number;
     commission_model: string | null;
     commission_rate: string | null;
     agreement_expiry: string | null;
     units: { id: number; code: string; unit_type: string; status: string }[];
-  }[];
+  })[];
 };
 
 type PropertyDetailData = {
   period: { from: string; to: string };
-  property: {
-    id: number;
-    name: string;
-    property_type: string;
-    location: string;
-    address: string;
-    branch: { id: number; name: string; town: string };
-    landlord: { id: number; name: string } | null;
-  };
+  property: DirectorPropertyProfile;
   summary: {
     invoice_count: number;
     invoiced: string;
@@ -98,6 +127,7 @@ type PropertyDetailData = {
     paid: string;
     waived: string;
     balance: string;
+    expenses: string;
   };
   units: {
     id: number;
@@ -110,6 +140,7 @@ type PropertyDetailData = {
     tenancies: {
       id: number;
       tenant_name: string;
+      tenancy_type: string;
       start_date: string;
       end_date: string | null;
       status: string;
@@ -154,6 +185,7 @@ type FinancialData = {
     paid_payouts: string;
     tax_withheld: string;
   };
+
   property_options?: { id: number; name: string; branch_name: string }[];
   pending_waiver_count?: number;
   waiver_requests?: {
@@ -193,6 +225,59 @@ type FinancialData = {
     payout_date: string | null;
   }[];
 };
+
+function normalizeDirectorProperty(
+  property: DirectorPropertyProfile,
+  unitCount = property.unit_count,
+): PropertyProfile {
+  return {
+    id: property.id,
+    name: property.name,
+    propertyType: property.property_type || '',
+    location: property.location || '',
+    address: property.address,
+    branchName: property.branch?.name || '',
+    landlordName: property.landlord?.name || null,
+    unitCount,
+    expectedUnitCount: property.expected_unit_count,
+    rentDueDay: property.rent_due_day,
+    defaultUnitType: property.default_unit_type,
+    defaultRent: property.default_rent,
+    amenities: Array.isArray(property.amenities) ? property.amenities.map(String) : [],
+    houseRules: propertyRuleStatements(property.house_rules),
+    handoverItems: Array.isArray(property.default_handover_items)
+      ? property.default_handover_items.filter(
+        (item): item is { name: string; quantity: number } =>
+          typeof item === 'object'
+          && item !== null
+          && 'name' in item
+          && typeof item.name === 'string'
+          && 'quantity' in item
+          && typeof item.quantity === 'number',
+      )
+      : [],
+    caretakers: Array.isArray(property.caretakers) ? property.caretakers : [],
+    unitTypes: Array.isArray(property.unit_types)
+      ? property.unit_types.map((unitType) => ({
+        id: unitType.id,
+        name: unitType.name,
+        unitCount: unitType.unit_count,
+        monthlyRent: unitType.monthly_rent,
+        securityDeposit: unitType.security_deposit,
+        utilities: Array.isArray(unitType.utilities)
+          ? unitType.utilities.map((utility) => ({
+            name: utility.name,
+            utilityType: utility.utility_type,
+            billingMethod: utility.billing_method,
+            fixedAmount: utility.fixed_amount,
+            ratePerUnit: utility.rate_per_unit,
+            depositAmount: utility.deposit_amount,
+          }))
+          : [],
+      }))
+      : [],
+  };
+}
 
 type AuditData = {
   events: {
@@ -242,14 +327,21 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       ...init?.headers,
     },
   });
-  const payload = await response.json().catch(() => null) as { error?: string; detail?: string } | T | null;
+  const contentType = response.headers.get('content-type') || 'unknown content type';
+  const payload = contentType.includes('json')
+    ? await response.json().catch(() => null) as { error?: string; detail?: string } | T | null
+    : null;
   if (!response.ok) {
     const message = payload && typeof payload === 'object' && ('error' in payload || 'detail' in payload)
       ? payload.error || payload.detail
       : undefined;
-    throw new Error(message || `Request failed with status ${response.status}.`);
+    throw new Error(
+      message || `The Director API returned ${contentType} instead of JSON (HTTP ${response.status}).`,
+    );
   }
-  if (!payload) throw new Error('The server returned an empty response.');
+  if (!payload) {
+    throw new Error(`The Director API returned ${contentType} instead of JSON (HTTP ${response.status}).`);
+  }
   return payload as T;
 }
 
@@ -508,38 +600,11 @@ function PropertiesSection({ data }: { data: PropertyData }) {
         </div>
         <div className="grid gap-4 lg:grid-cols-2">
           {pagination.pageRecords.map((property) => (
-            <article key={property.id} data-portal-card className="rounded-2xl border border-[#e7ebe5] bg-white p-5 shadow-[0_8px_24px_rgba(27,48,34,0.035)] sm:p-6">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <p className="text-[10px] font-bold uppercase tracking-[0.15em] text-[#839087]">{property.property_type || 'Property'} · {property.branch.name}</p>
-                  <h2 className="mt-1 text-lg font-bold tracking-tight text-[#243b2c]">{property.name}</h2>
-                  <p className="mt-1 text-sm text-[#78867b]">{property.location}{property.address ? ` · ${property.address}` : ''}</p>
-                </div>
-                <span className="rounded-full bg-[#f0f5ec] px-3 py-1.5 text-xs font-bold text-[#587846]">{property.occupancy_rate}% occupied</span>
-              </div>
-              <div className="mt-5 grid grid-cols-2 gap-3">
-                <div className="rounded-xl bg-[#f8faf7] p-3">
-                  <p className="text-[10px] font-bold uppercase tracking-wide text-[#849087]">Units occupied</p>
-                  <p className="mt-1 text-sm font-bold text-[#344b3b]">{property.occupied_count} of {property.unit_count}</p>
-                </div>
-                <div className="rounded-xl bg-[#f8faf7] p-3">
-                  <p className="text-[10px] font-bold uppercase tracking-wide text-[#849087]">Landlord</p>
-                  <p className="mt-1 truncate text-sm font-bold text-[#344b3b]">{property.landlord?.name || 'Not assigned'}</p>
-                </div>
-              </div>
-              <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 text-xs text-[#68776d]">
-                <span>Commission: {property.commission_model ? `${property.commission_model}${property.commission_rate ? ` (${property.commission_rate}%)` : ''}` : 'No active agreement'}</span>
-                <span>Agreement expiry: {property.agreement_expiry || 'Open-ended / not set'}</span>
-              </div>
-              <details className="mt-4 border-t border-[#edf0eb] pt-3">
-                <summary className="cursor-pointer text-xs font-bold text-[#466253]">View {property.units.length} unit{property.units.length === 1 ? '' : 's'}</summary>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {property.units.map((unit) => <span key={unit.id} className="rounded-full bg-[#f3f6f1] px-2.5 py-1 text-xs text-[#52665a]">{unit.code}: {unit.status.replaceAll('_', ' ')}</span>)}
-                  {property.units.length === 0 && <span className="text-xs text-[#89948c]">No units recorded.</span>}
-                </div>
-              </details>
-              <Link href={`/admin/properties/${property.id}`} className="mt-4 inline-flex rounded-lg bg-[#edf4e8] px-3 py-2 text-xs font-bold text-[#456c3d] transition hover:bg-[#e1edd8]">Open property overview →</Link>
-            </article>
+            <PropertyProfileCard
+              key={property.id}
+              property={normalizeDirectorProperty(property)}
+              href={`/admin/properties/${property.id}`}
+            />
           ))}
           {filteredProperties.length === 0 && (
             <p className="rounded-2xl border border-dashed border-[#dfe5df] bg-white px-5 py-10 text-center text-sm text-[#89948c] lg:col-span-2">
@@ -562,136 +627,43 @@ function PropertyDetailSection({
   month: string;
   onMonthChange: (month: string) => void;
 }) {
-  const [search, setSearch] = useState('');
-  const [unitStatus, setUnitStatus] = useState('all');
-  const [paymentStatus, setPaymentStatus] = useState('all');
-  const statusLabel = (value: string) => value.replaceAll('_', ' ');
-  const unitStatuses = useMemo(
-    () => [...new Set(data.units.map((unit) => unit.status).filter(Boolean))].sort(),
-    [data.units],
-  );
-  const paymentStatuses = useMemo(
-    () => [...new Set(data.units.flatMap((unit) => unit.tenancies.map((tenancy) => tenancy.payment_status)))].sort(),
-    [data.units],
-  );
-  const filteredUnits = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return data.units.filter((unit) => {
-      const matchesSearch = !query || [
-        unit.code,
-        unit.unit_type,
-        ...unit.tenancies.map((tenancy) => tenancy.tenant_name),
-      ].join(' ').toLowerCase().includes(query);
-      const matchesPayment = paymentStatus === 'all'
-        || unit.tenancies.some((tenancy) => tenancy.payment_status === paymentStatus);
-      return matchesSearch
-        && (unitStatus === 'all' || unit.status === unitStatus)
-        && matchesPayment;
-    });
-  }, [data.units, paymentStatus, search, unitStatus]);
-  const pagination = usePortalPagination(filteredUnits);
-
+  const property = normalizeDirectorProperty(data.property, data.units.length);
+  const summary: PropertyPeriodSummary = {
+    invoiced: data.summary.invoiced,
+    moveInInvoiced: data.summary.move_in_invoiced,
+    paid: data.summary.paid,
+    waived: data.summary.waived,
+    expenses: data.summary.expenses,
+    balance: data.summary.balance,
+  };
+  const units: PropertyUnitRecord[] = data.units.map((unit) => ({
+    id: unit.id,
+    code: unit.code,
+    unitType: unit.unit_type || '',
+    status: unit.status || '',
+    tenancies: (Array.isArray(unit.tenancies) ? unit.tenancies : []).map((tenancy) => ({
+      id: tenancy.id,
+      tenantName: tenancy.tenant_name || '',
+      tenancyType: tenancy.tenancy_type || '',
+      startDate: tenancy.start_date || '',
+      status: tenancy.status || '',
+      invoiced: tenancy.invoiced || '0',
+      paid: tenancy.paid || '0',
+      waived: tenancy.waived || '0',
+      balance: tenancy.balance || '0',
+      paymentStatus: tenancy.payment_status || 'not_paid',
+    })),
+  }));
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#e7ebe5] bg-white px-4 py-3 shadow-[0_6px_18px_rgba(27,48,34,0.025)] sm:px-5">
-        <div>
-          <p className="text-xs font-bold text-[#425849]">Property reporting month</p>
-          <p className="mt-0.5 text-[11px] text-[#8a968e]">Invoices are grouped by the service period they cover.</p>
-        </div>
-        <label className="text-xs font-semibold text-[#607267]">
-          <span className="sr-only">Reporting month</span>
-          <input aria-label="Reporting month" className="rounded-xl border border-[#dfe5df] bg-[#fbfcfa] px-3 py-2 text-sm font-semibold text-[#34503d] outline-none transition focus:border-[#89a66b] focus:ring-4 focus:ring-[#eaf1e4]" type="month" value={month} onChange={(event) => onMonthChange(event.target.value)} />
-        </label>
-      </div>
-      <section className="rounded-[26px] bg-[#173b2e] px-6 py-7 text-white shadow-[0_16px_40px_rgba(23,59,46,0.13)] sm:px-8">
-        <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#c5e1b4]">{data.property.branch.name} · {data.property.property_type || 'Property'}</p>
-        <h1 className="mt-2 text-3xl font-semibold tracking-tight">{data.property.name}</h1>
-        <p className="mt-2 text-sm text-white/65">{data.property.location}{data.property.address ? ` · ${data.property.address}` : ''} · {data.property.landlord?.name || 'No landlord assigned'}</p>
-        <p className="mt-1 text-xs text-white/50">Reporting period: {data.period.from} to {data.period.to}</p>
-      </section>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        <Metric label="Issued for this period" value={currency.format(Number(data.summary.invoiced))} />
-        <Metric label="Move-in invoices" value={currency.format(Number(data.summary.move_in_invoiced))} />
-        <Metric label="Monthly invoices" value={currency.format(Number(data.summary.monthly_invoiced))} />
-        <Metric label="Other invoices" value={currency.format(Number(data.summary.other_invoiced))} />
-        <Metric label="Paid against these invoices" value={currency.format(Number(data.summary.paid))} />
-        <Metric label="Approved waivers" value={currency.format(Number(data.summary.waived))} />
-        <Metric label="Outstanding balance" value={currency.format(Number(data.summary.balance))} />
-      </div>
-      <section className="space-y-4">
-        <div className="grid gap-3 rounded-2xl border border-[#e7ebe5] bg-white p-4 shadow-[0_6px_18px_rgba(27,48,34,0.025)] sm:grid-cols-3">
-          <label className="text-xs font-semibold text-[#607267]">Search units and tenants
-            <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Unit code, type, tenant" className="mt-1 block w-full rounded-xl border border-[#dfe5df] px-3 py-2 text-sm font-normal" />
-          </label>
-          <label className="text-xs font-semibold text-[#607267]">Unit status
-            <select value={unitStatus} onChange={(event) => setUnitStatus(event.target.value)} className="mt-1 block w-full rounded-xl border border-[#dfe5df] bg-white px-3 py-2 text-sm font-normal">
-              <option value="all">All unit statuses</option>
-              {unitStatuses.map((status) => <option key={status} value={status}>{statusLabel(status)}</option>)}
-            </select>
-          </label>
-          <label className="text-xs font-semibold text-[#607267]">Tenant payment status
-            <select value={paymentStatus} onChange={(event) => setPaymentStatus(event.target.value)} className="mt-1 block w-full rounded-xl border border-[#dfe5df] bg-white px-3 py-2 text-sm font-normal">
-              <option value="all">All payment statuses</option>
-              {paymentStatuses.map((status) => <option key={status} value={status}>{statusLabel(status)}</option>)}
-            </select>
-          </label>
-        </div>
-        <div className="grid gap-4 xl:grid-cols-2">
-          {pagination.pageRecords.map((unit) => (
-            <article key={unit.id} data-portal-card className="rounded-2xl border border-[#e7ebe5] bg-white p-5 shadow-[0_8px_24px_rgba(27,48,34,0.035)] sm:p-6">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#839087]">{unit.unit_type || 'Unit'}</p>
-                  <h2 className="mt-1 text-lg font-bold text-[#243b2c]">{unit.code}</h2>
-                </div>
-                <span className="rounded-full bg-[#f0f5ec] px-3 py-1.5 text-xs font-bold capitalize text-[#587846]">{statusLabel(unit.status)}</span>
-              </div>
-              <div className="mt-4 grid grid-cols-2 gap-3">
-                <div className="rounded-xl bg-[#f8faf7] p-3">
-                  <p className="text-[10px] font-bold uppercase tracking-wide text-[#849087]">Monthly rent</p>
-                  <p className="mt-1 text-sm font-bold text-[#344b3b]">{currency.format(Number(unit.monthly_rent))}</p>
-                </div>
-                <div className="rounded-xl bg-[#f8faf7] p-3">
-                  <p className="text-[10px] font-bold uppercase tracking-wide text-[#849087]">Fixed utilities / recurring</p>
-                  <p className="mt-1 text-sm font-bold text-[#344b3b]">{currency.format(Number(unit.fixed_utilities))}</p>
-                  {unit.fixed_utility_items.length > 0 && <p className="mt-1 text-[11px] text-[#849087]">{unit.fixed_utility_items.map((item) => `${item.name}: ${currency.format(Number(item.amount))}`).join(' · ')}</p>}
-                </div>
-              </div>
-              <div className="mt-5 border-t border-[#edf0eb] pt-4">
-                <h3 className="text-xs font-bold uppercase tracking-wide text-[#66776a]">Tenancy and payment records</h3>
-                <div className="mt-3 space-y-3">
-                  {unit.tenancies.map((tenancy) => (
-                    <div key={tenancy.id} className="rounded-xl border border-[#edf0eb] p-3">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
-                          <p className="text-sm font-bold text-[#344b3b]">{tenancy.tenant_name}</p>
-                          <p className="mt-1 text-[11px] text-[#89948c]">{tenancy.start_date} – {tenancy.end_date || 'Ongoing'} · {statusLabel(tenancy.status)}</p>
-                        </div>
-                        <span className="rounded-full bg-[#f3f6f1] px-2.5 py-1 text-[10px] font-bold capitalize text-[#587846]">{statusLabel(tenancy.payment_status)}</span>
-                      </div>
-                      <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-[#68776d] sm:grid-cols-4">
-                        <span>Invoiced <strong className="block text-[#344b3b]">{currency.format(Number(tenancy.invoiced))}</strong></span>
-                        <span>Paid <strong className="block text-[#344b3b]">{currency.format(Number(tenancy.paid))}</strong></span>
-                        <span>Waived <strong className="block text-[#344b3b]">{currency.format(Number(tenancy.waived))}</strong></span>
-                        <span>Balance <strong className="block text-[#344b3b]">{currency.format(Number(tenancy.balance))}</strong></span>
-                      </div>
-                      {tenancy.invoices.map((invoice) => (
-                        <p key={invoice.id} className="mt-2 rounded-lg bg-[#f8faf7] px-3 py-2 text-[11px] text-[#68776d]">
-                          {invoice.is_move_in ? 'Move-in invoice' : 'Invoice'} {invoice.number} · {invoice.period_start} – {invoice.period_end} · {currency.format(Number(invoice.total))} · {statusLabel(invoice.payment_status)}
-                        </p>
-                      ))}
-                    </div>
-                  ))}
-                  {unit.tenancies.length === 0 && <p className="text-xs text-[#89948c]">No tenancy overlaps this reporting month.</p>}
-                </div>
-              </div>
-            </article>
-          ))}
-          {filteredUnits.length === 0 && <p className="rounded-2xl border border-dashed border-[#dfe5df] bg-white px-5 py-10 text-center text-sm text-[#89948c] xl:col-span-2">{data.units.length === 0 ? 'No units are recorded for this property.' : 'No units match these filters.'}</p>}
-        </div>
-        <PortalPagination page={pagination.page} pageCount={pagination.pageCount} pageSize={pagination.pageSize} total={filteredUnits.length} onPageChange={pagination.setPage} onPageSizeChange={pagination.setPageSize} />
-      </section>
-    </div>
+    <PropertyDetailView
+      property={property}
+      period={data.period}
+      month={month}
+      summary={summary}
+      units={units}
+      onMonthChange={onMonthChange}
+      backHref="/admin/properties"
+    />
   );
 }
 
