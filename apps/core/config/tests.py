@@ -106,7 +106,6 @@ from users.models import (
     Tenancy,
     TenantBlacklistReview,
     Tenant,
-    TenantExitReceivable,
     TenantActivationChallenge,
     TenantCredit,
     TenantDocument,

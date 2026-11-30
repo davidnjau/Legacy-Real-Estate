@@ -29,7 +29,6 @@ from users.models import (
     MoveInPaymentAllocation,
     MoveOutSettlement,
     Payment,
-    PaymentAllocation,
     Property,
     PropertyExpense,
     RemittanceBatch,

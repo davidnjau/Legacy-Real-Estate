@@ -6,7 +6,6 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
 
-from users.financial_categories import charge_category_for
 from users.financial_ledger import ensure_default_chart_of_accounts, post_journal_entry
 from users.models import (
     InvoiceLine,
