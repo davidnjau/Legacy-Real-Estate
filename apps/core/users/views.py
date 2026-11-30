@@ -22040,7 +22040,7 @@ def property_officer_monthly_ledger(request):
     return JsonResponse({"month": month, "as_of": as_of.isoformat(), "summary": summary, "ledger": rows})
 
 
-def _property_officer_ledger_period(request):
+def _property_officer_ledger_period(request, *, allow_future=False):
     month = request.GET.get("month") or timezone.localdate().strftime("%Y-%m")
     try:
         start = datetime.strptime(month, "%Y-%m").date()
@@ -22058,7 +22058,7 @@ def _property_officer_ledger_period(request):
             "month must use the YYYY-MM format.",
             "invalid-month",
         )
-    if start > timezone.localdate().replace(day=1):
+    if not allow_future and start > timezone.localdate().replace(day=1):
         return None, None, _problem(
             400,
             "Invalid month",
@@ -22078,7 +22078,7 @@ def property_officer_move_in_ledger(request):
     properties, error = _property_officer_monthly_ledger_properties(request)
     if error:
         return error
-    start, end, error = _property_officer_ledger_period(request)
+    start, end, error = _property_officer_ledger_period(request, allow_future=True)
     if error:
         return error
     status_filter = request.GET.get("status", "all")
@@ -22210,7 +22210,7 @@ def property_officer_move_out_ledger(request):
     properties, error = _property_officer_monthly_ledger_properties(request)
     if error:
         return error
-    start, end, error = _property_officer_ledger_period(request)
+    start, end, error = _property_officer_ledger_period(request, allow_future=True)
     if error:
         return error
     status_filter = request.GET.get("status", "all")

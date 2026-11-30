@@ -241,7 +241,10 @@ class FinancialPolicyTests(TestCase):
 
         decision = self.client.post(
             f"/api/v1/manager/agreement-term-versions/{version_id}/decision",
-            data={"action": "approve"},
+            data={
+                "action": "approve",
+                "reason": "Verified the proposed agreement terms.",
+            },
             content_type="application/json",
         )
         self.assertEqual(decision.status_code, 200, decision.content)

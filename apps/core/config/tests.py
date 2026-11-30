@@ -6722,7 +6722,7 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(
             set(move_out_entry.lines.values_list("account__code", flat=True)),
-            {"1000", "2000", "2100"},
+            {"1050", "2000", "2100"},
         )
         self.assertEqual(
             DepositEntry.objects.filter(
@@ -7382,6 +7382,17 @@ class UserAccessTests(TestCase):
             PropertyExpense.objects.get(pk=expense_id).status,
             PropertyExpense.STATUS_SUBMITTED,
         )
+        receipt = SimpleUploadedFile(
+            "night-guard-receipt.pdf",
+            b"%PDF-1.7 night guard receipt",
+            content_type="application/pdf",
+        )
+        with patch("users.views.upload_private_object"):
+            attached = self.client.post(
+                f"/api/v1/property-expenses/{expense_id}/receipt",
+                data={"receipt": receipt},
+            )
+        self.assertEqual(attached.status_code, 200, attached.content)
         approved = self.client.post(
             f"/api/v1/property-expenses/{expense_id}/approval",
             data={"approved": True},
@@ -13937,7 +13948,10 @@ class UserAccessTests(TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/v1/landlord/remittances/{revised_id}/decision",
-                data={"action": "approve"},
+                data={
+                    "action": "approve",
+                    "review_note": "Out-of-scope reviewer cannot approve this remittance.",
+                },
                 content_type="application/json",
             ).status_code,
             404,
