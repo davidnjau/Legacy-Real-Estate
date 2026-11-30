@@ -41,6 +41,9 @@ type TenantRecord = {
   phone: string;
   portal_user_id: number | null;
   is_provisional: boolean;
+  is_blacklisted: boolean;
+  has_active_tenancy?: boolean | null;
+  has_pending_blacklist_review?: boolean | null;
   documents?: TenantDocumentRecord[];
 };
 
@@ -124,6 +127,10 @@ export default function TenantOnboarding() {
   const [tenantSearch, setTenantSearch] = useState('');
   const [tenantAccessFilter, setTenantAccessFilter] = useState<'all' | 'active' | 'pending'>('all');
   const [tenantDocumentFilter, setTenantDocumentFilter] = useState<'all' | 'with_documents' | 'without_documents'>('all');
+  const [blacklistReviewTenantId, setBlacklistReviewTenantId] = useState<number | null>(null);
+  const [blacklistReason, setBlacklistReason] = useState('');
+  const [blacklistEvidence, setBlacklistEvidence] = useState('');
+  const [blacklistSavingId, setBlacklistSavingId] = useState<number | null>(null);
 
   const [tenantType, setTenantType] = useState<'individual' | 'company'>('individual');
   const [selectedAccount, setSelectedAccount] = useState<ExistingAccount | null>(null);
@@ -473,6 +480,41 @@ export default function TenantOnboarding() {
       setError(cause instanceof Error ? cause.message : 'Unable to upload the tenant document.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function submitBlacklistReview(
+    event: FormEvent<HTMLFormElement>,
+    tenant: TenantRecord,
+  ) {
+    event.preventDefault();
+    setBlacklistSavingId(tenant.id);
+    setError('');
+    setNotice('');
+    try {
+      await requestJson<{ review: { id: number } }>(
+        `/api/property-officer/tenants/${tenant.id}/blacklist-reviews`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: blacklistReason,
+            evidence_summary: blacklistEvidence,
+          }),
+        },
+      );
+      setTenants((current) => current.map((record) => (
+        record.id === tenant.id
+          ? { ...record, has_pending_blacklist_review: true }
+          : record
+      )));
+      setBlacklistReviewTenantId(null);
+      setBlacklistReason('');
+      setBlacklistEvidence('');
+      setNotice(`Blacklist review requested for ${tenant.name}. A Branch Manager must review the documented history.`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to request a blacklist review.');
+    } finally {
+      setBlacklistSavingId(null);
     }
   }
 
@@ -878,9 +920,77 @@ export default function TenantOnboarding() {
                           </div>
                         ) : <p className="mt-2 text-xs text-slate-400">No supporting documents attached.</p>}
                       </div>
-                      <span className={`shrink-0 self-start rounded-full px-2.5 py-1 text-xs font-semibold ${tenant.portal_user_id ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
-                        {tenant.portal_user_id ? 'Portal active' : 'Setup pending'}
-                      </span>
+                      <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
+                        <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tenant.portal_user_id ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                          {tenant.portal_user_id ? 'Portal active' : 'Setup pending'}
+                        </span>
+                        {tenant.is_blacklisted && (
+                          <span className="rounded-full bg-red-100 px-2.5 py-1 text-xs font-semibold text-red-800">Blacklisted</span>
+                        )}
+                        {tenant.has_pending_blacklist_review && (
+                          <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-900">Blacklist review pending</span>
+                        )}
+                        {tenant.has_active_tenancy === false
+                          && !tenant.is_blacklisted
+                          && !tenant.has_pending_blacklist_review
+                          && blacklistReviewTenantId !== tenant.id && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBlacklistReviewTenantId(tenant.id);
+                              setBlacklistReason('');
+                              setBlacklistEvidence('');
+                            }}
+                            className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Request blacklist review
+                          </button>
+                        )}
+                        {blacklistReviewTenantId === tenant.id && (
+                          <form
+                            className="w-full space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-left sm:w-96"
+                            onSubmit={(event) => void submitBlacklistReview(event, tenant)}
+                          >
+                            <label className="block text-xs font-semibold text-slate-700">
+                              Reason for review
+                              <textarea
+                                className={fieldClass}
+                                value={blacklistReason}
+                                onChange={(event) => setBlacklistReason(event.target.value)}
+                                maxLength={1000}
+                                required
+                              />
+                            </label>
+                            <label className="block text-xs font-semibold text-slate-700">
+                              Documented default or damage history
+                              <textarea
+                                className={fieldClass}
+                                value={blacklistEvidence}
+                                onChange={(event) => setBlacklistEvidence(event.target.value)}
+                                maxLength={5000}
+                                required
+                              />
+                            </label>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                disabled={blacklistSavingId === tenant.id}
+                                onClick={() => setBlacklistReviewTenantId(null)}
+                                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-50"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={blacklistSavingId === tenant.id}
+                                className="rounded-lg bg-emerald-800 px-3 py-2 text-xs font-bold text-white disabled:opacity-50"
+                              >
+                                {blacklistSavingId === tenant.id ? 'Submitting…' : 'Submit for review'}
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </div>
                     </li>
                   ))}
                   {!filteredTenants.length && (

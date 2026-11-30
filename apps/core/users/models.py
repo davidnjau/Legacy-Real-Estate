@@ -79,6 +79,941 @@ class AgencySettings(models.Model):
         if not isinstance(self.sms_templates, dict):
             raise ValidationError({"sms_templates": "SMS templates must be an object."})
 
+
+class LedgerPot(models.TextChoices):
+    AGENCY_INCOME = "agency_income", "Agency income"
+    LANDLORD_TRUST = "landlord_trust", "Landlord trust"
+    DEPOSIT_TRUST = "deposit_trust", "Deposit trust"
+
+
+class SubLedgerType(models.TextChoices):
+    MOVE_IN = "move_in", "Move-in"
+    MONTHLY = "monthly", "Monthly"
+    MOVE_OUT = "move_out", "Move-out"
+
+
+class ChartOfAccount(models.Model):
+    TYPE_ASSET = "asset"
+    TYPE_LIABILITY = "liability"
+    TYPE_EQUITY = "equity"
+    TYPE_REVENUE = "revenue"
+    TYPE_EXPENSE = "expense"
+    TYPE_CHOICES = (
+        (TYPE_ASSET, "Asset"),
+        (TYPE_LIABILITY, "Liability"),
+        (TYPE_EQUITY, "Equity"),
+        (TYPE_REVENUE, "Revenue"),
+        (TYPE_EXPENSE, "Expense"),
+    )
+    POT_AGENCY_INCOME = LedgerPot.AGENCY_INCOME
+    POT_LANDLORD_TRUST = LedgerPot.LANDLORD_TRUST
+    POT_DEPOSIT_TRUST = LedgerPot.DEPOSIT_TRUST
+    POT_CHOICES = LedgerPot.choices
+    POT_OPERATING = POT_AGENCY_INCOME
+    POT_TRUST = POT_LANDLORD_TRUST
+    POT_TAX = POT_AGENCY_INCOME
+
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="chart_of_accounts")
+    code = models.CharField(max_length=30)
+    name = models.CharField(max_length=120)
+    account_type = models.CharField(max_length=12, choices=TYPE_CHOICES)
+    pot = models.CharField(max_length=20, choices=POT_CHOICES)
+    is_active = models.BooleanField(default=True)
+    is_bank_account = models.BooleanField(default=False)
+    bank_name = models.CharField(max_length=120, blank=True)
+    account_identifier = models.CharField(max_length=120, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["code", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "code"], name="users_chart_account_agency_code_unique"),
+        ]
+
+
+class JournalEntry(models.Model):
+    EVENT_CHOICES = (
+        ("tenant_payment", "Tenant payment"),
+        ("move_in_payment", "Move-in payment"),
+        ("move_out_approval", "Move-out approval"),
+        ("move_out_payout", "Move-out payout"),
+        ("landlord_remittance", "Landlord remittance"),
+        ("property_expense", "Property expense"),
+        ("commission", "Management commission"),
+        ("tax_withholding", "Tax withholding"),
+        ("pot_transfer", "Pot transfer"),
+        ("tax_filing", "Tax filing"),
+        ("payroll", "Payroll"),
+        ("reversal", "Reversal"),
+        ("adjustment", "Adjustment"),
+    )
+
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="journal_entries")
+    reference = models.CharField(max_length=100)
+    event_type = models.CharField(max_length=30, choices=EVENT_CHOICES)
+    description = models.CharField(max_length=255)
+    effective_at = models.DateTimeField()
+    posted_at = models.DateTimeField(blank=True, null=True)
+    origin_type = models.CharField(max_length=60, blank=True)
+    origin_id = models.CharField(max_length=80, blank=True)
+    reversal_of = models.OneToOneField(
+        "self",
+        on_delete=models.PROTECT,
+        related_name="reversal",
+        blank=True,
+        null=True,
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_journal_entries",
+        blank=True,
+        null=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-effective_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "reference"], name="users_journal_agency_reference_unique"),
+        ]
+        indexes = [models.Index(fields=["agency", "effective_at"])]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).values("posted_at").first()
+            if previous and previous["posted_at"] is not None:
+                raise ValidationError("Posted journal entries are immutable; post a reversal instead.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.posted_at is not None:
+            raise ValidationError("Posted journal entries cannot be deleted; post a reversal instead.")
+        return super().delete(*args, **kwargs)
+
+
+class JournalLine(models.Model):
+    SUB_LEDGER_CHOICES = SubLedgerType.choices
+
+    entry = models.ForeignKey(JournalEntry, on_delete=models.PROTECT, related_name="lines")
+    account = models.ForeignKey(ChartOfAccount, on_delete=models.PROTECT, related_name="journal_lines")
+    debit = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    credit = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    sub_ledger_type = models.CharField(max_length=20, choices=SUB_LEDGER_CHOICES, blank=True)
+    property = models.ForeignKey(
+        "Property",
+        on_delete=models.PROTECT,
+        related_name="journal_lines",
+        blank=True,
+        null=True,
+    )
+    landlord = models.ForeignKey(
+        "Landlord",
+        on_delete=models.PROTECT,
+        related_name="journal_lines",
+        blank=True,
+        null=True,
+    )
+    tenancy = models.ForeignKey(
+        "Tenancy",
+        on_delete=models.PROTECT,
+        related_name="journal_lines",
+        blank=True,
+        null=True,
+    )
+    charge_category = models.CharField(max_length=30, blank=True)
+    memo = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    (models.Q(debit__gt=0) & models.Q(credit=0))
+                    | (models.Q(credit__gt=0) & models.Q(debit=0))
+                ),
+                name="users_journal_line_one_positive_side",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.entry_id and self.entry.posted_at is not None:
+            raise ValidationError("Lines in a posted journal entry are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.entry.posted_at is not None:
+            raise ValidationError("Lines in a posted journal entry are immutable.")
+        return super().delete(*args, **kwargs)
+
+
+class InterPotTransfer(models.Model):
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="pot_transfers")
+    from_account = models.ForeignKey(
+        ChartOfAccount,
+        on_delete=models.PROTECT,
+        related_name="transfers_out",
+    )
+    to_account = models.ForeignKey(
+        ChartOfAccount,
+        on_delete=models.PROTECT,
+        related_name="transfers_in",
+    )
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    reference = models.CharField(max_length=100)
+    journal_entry = models.OneToOneField(
+        JournalEntry,
+        on_delete=models.PROTECT,
+        related_name="pot_transfer",
+    )
+    transferred_at = models.DateTimeField()
+    transferred_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="inter_pot_transfers",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "reference"], name="users_pot_transfer_agency_ref_unique"),
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="users_pot_transfer_amount_positive"),
+        ]
+
+
+class BankReconciliation(models.Model):
+    STATUS_OPEN = "open"
+    STATUS_RECONCILED = "reconciled"
+    STATUS_CHOICES = ((STATUS_OPEN, "Open"), (STATUS_RECONCILED, "Reconciled"))
+
+    account = models.ForeignKey(ChartOfAccount, on_delete=models.PROTECT, related_name="reconciliations")
+    period_start = models.DateField()
+    period_end = models.DateField()
+    opening_balance = models.DecimalField(max_digits=14, decimal_places=2)
+    statement_closing_balance = models.DecimalField(max_digits=14, decimal_places=2)
+    ledger_closing_balance = models.DecimalField(max_digits=14, decimal_places=2)
+    statement_reference = models.CharField(max_length=100, blank=True)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default=STATUS_OPEN)
+    reconciled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="bank_reconciliations",
+        blank=True,
+        null=True,
+    )
+    reconciled_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-period_end", "account_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["account", "period_start", "period_end"],
+                name="users_bank_reconciliation_period_unique",
+            ),
+        ]
+
+    @property
+    def variance(self):
+        return self.statement_closing_balance - self.ledger_closing_balance
+
+    def save(self, *args, **kwargs):
+        if self.pk and type(self).objects.filter(pk=self.pk, status=self.STATUS_RECONCILED).exists():
+            raise ValidationError("Completed bank reconciliations are immutable.")
+        super().save(*args, **kwargs)
+
+
+class CashClose(models.Model):
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="cash_closes")
+    close_date = models.DateField()
+    expected_cash = models.DecimalField(max_digits=14, decimal_places=2)
+    expected_cheques = models.DecimalField(max_digits=14, decimal_places=2)
+    counted_cash = models.DecimalField(max_digits=14, decimal_places=2)
+    counted_cheques = models.DecimalField(max_digits=14, decimal_places=2)
+    banked_cash = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    banked_cheques = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    bank_reference = models.CharField(max_length=100, blank=True)
+    notes = models.TextField(blank=True)
+    prepared_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="prepared_cash_closes",
+    )
+    closed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-close_date", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "close_date"], name="users_cash_close_agency_date_unique"),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(expected_cash__gte=0)
+                    & models.Q(expected_cheques__gte=0)
+                    & models.Q(counted_cash__gte=0)
+                    & models.Q(counted_cheques__gte=0)
+                    & models.Q(banked_cash__gte=0)
+                    & models.Q(banked_cheques__gte=0)
+                ),
+                name="users_cash_close_amounts_nonnegative",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if (
+            self.counted_cash != self.expected_cash
+            or self.counted_cheques != self.expected_cheques
+        ) and not self.notes.strip():
+            raise ValidationError({"notes": "Explain any cash or cheque variance before closing."})
+        if (self.banked_cash or self.banked_cheques) and not self.bank_reference.strip():
+            raise ValidationError({"bank_reference": "A bank reference is required for deposited funds."})
+
+
+class AccountingPeriodLock(models.Model):
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="accounting_period_locks")
+    period_start = models.DateField()
+    period_end = models.DateField()
+    locked_at = models.DateTimeField()
+    is_locked = models.BooleanField(default=True)
+    unlocked_at = models.DateTimeField(blank=True, null=True)
+    unlocked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="unlocked_accounting_periods",
+        blank=True,
+        null=True,
+    )
+    unlock_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-period_start"]
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "period_start"], name="users_period_lock_agency_start_unique"),
+            models.CheckConstraint(condition=models.Q(period_end__gte=models.F("period_start")), name="users_period_lock_dates_valid"),
+        ]
+
+
+class AgreementTermVersion(models.Model):
+    management_agreement = models.ForeignKey(
+        "ManagementAgreement",
+        on_delete=models.PROTECT,
+        related_name="term_versions",
+    )
+    version = models.PositiveSmallIntegerField()
+    effective_from = models.DateField()
+    effective_to = models.DateField(blank=True, null=True)
+    terms = models.JSONField()
+    status = models.CharField(
+        max_length=12,
+        choices=(("pending", "Pending"), ("approved", "Approved"), ("rejected", "Rejected")),
+        default="pending",
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="requested_agreement_versions",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="approved_agreement_versions",
+        blank=True,
+        null=True,
+    )
+    approved_at = models.DateTimeField(blank=True, null=True)
+    rejected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="rejected_agreement_versions",
+        blank=True,
+        null=True,
+    )
+    rejected_at = models.DateTimeField(blank=True, null=True)
+    rejection_reason = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-effective_from", "-version"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["management_agreement", "version"],
+                name="users_agreement_version_number_unique",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.get(pk=self.pk)
+            immutable_fields = (
+                "management_agreement_id",
+                "version",
+                "effective_from",
+                "terms",
+                "requested_by_id",
+            )
+            if any(getattr(previous, field) != getattr(self, field) for field in immutable_fields):
+                raise ValidationError("Agreement terms are immutable; create a new version.")
+            is_closing_version = (
+                previous.status == "approved"
+                and self.status == "approved"
+                and previous.effective_to is None
+                and self.effective_to is not None
+                and self.approved_by_id == previous.approved_by_id
+                and self.approved_at == previous.approved_at
+                and self.rejected_by_id == previous.rejected_by_id
+                and self.rejected_at == previous.rejected_at
+                and self.rejection_reason == previous.rejection_reason
+            )
+            if not is_closing_version and (
+                previous.status != "pending" or self.status not in {"approved", "rejected"}
+            ):
+                raise ValidationError("Agreement term versions may only transition once from pending.")
+            if self.status == "approved" and (
+                not self.approved_by_id
+                or not self.approved_at
+                or self.approved_by_id == self.requested_by_id
+            ):
+                raise ValidationError("Agreement terms require approval by a different user.")
+            if self.status == "rejected" and (
+                not self.rejected_by_id
+                or not self.rejected_at
+                or self.rejected_by_id == self.requested_by_id
+                or not self.rejection_reason.strip()
+            ):
+                raise ValidationError("Rejected agreement terms require a different reviewer and reason.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Agreement term versions are immutable.")
+
+    def clean(self):
+        super().clean()
+        if self.effective_to and self.effective_to < self.effective_from:
+            raise ValidationError({"effective_to": "The agreement end date cannot precede its start date."})
+
+
+class TaxConfiguration(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_REJECTED = "rejected"
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="tax_configurations")
+    version = models.PositiveSmallIntegerField(default=1)
+    effective_from = models.DateField()
+    effective_to = models.DateField(blank=True, null=True)
+    vat_registered = models.BooleanField(default=False)
+    vat_rate = models.DecimalField(max_digits=5, decimal_places=2, default=16)
+    vat_on_commission_mode = models.CharField(
+        max_length=12,
+        choices=(("exclusive", "VAT exclusive"), ("inclusive", "VAT inclusive")),
+        default="exclusive",
+    )
+    vat_deadline_day = models.PositiveSmallIntegerField(default=20)
+    mri_rate = models.DecimalField(max_digits=5, decimal_places=2, default=7.5)
+    mri_annual_min_kes = models.DecimalField(max_digits=14, decimal_places=2, default=288000)
+    mri_annual_max_kes = models.DecimalField(max_digits=14, decimal_places=2, default=15000000)
+    mri_annual_threshold = models.DecimalField(max_digits=14, decimal_places=2, default=288000)
+    mri_deadline_day = models.PositiveSmallIntegerField(default=20)
+    mri_withheld_deadline_day = models.PositiveSmallIntegerField(default=20)
+    mri_agent_remittance_working_days = models.PositiveSmallIntegerField(default=5)
+    mri_self_filing_day_of_month = models.PositiveSmallIntegerField(default=20)
+    non_resident_wht_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    default_commission_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    default_letting_fee_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    monthly_remittance_day = models.PositiveSmallIntegerField(default=10)
+    grace_period_days = models.PositiveSmallIntegerField(default=5)
+    mri_filing_mode = models.CharField(
+        max_length=16,
+        choices=(("self_filed", "Self-filed"), ("withheld", "Withheld")),
+        default="self_filed",
+    )
+    verification_notice = models.CharField(max_length=255)
+    status = models.CharField(
+        max_length=12,
+        choices=(
+            (STATUS_PENDING, "Pending approval"),
+            (STATUS_APPROVED, "Approved"),
+            (STATUS_REJECTED, "Rejected"),
+        ),
+        default=STATUS_PENDING,
+    )
+    configured_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="configured_tax_policies",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="approved_tax_policies",
+        blank=True,
+        null=True,
+    )
+    approved_at = models.DateTimeField(blank=True, null=True)
+    rejected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="rejected_tax_policies",
+        blank=True,
+        null=True,
+    )
+    rejected_at = models.DateTimeField(blank=True, null=True)
+    rejection_reason = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-effective_from", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["agency", "effective_from", "version"],
+                name="users_tax_config_version_unique",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(vat_rate__gte=0)
+                    & models.Q(vat_rate__lte=100)
+                    & models.Q(vat_deadline_day__gte=1)
+                    & models.Q(vat_deadline_day__lte=31)
+                    & models.Q(mri_annual_min_kes__gte=0)
+                    & models.Q(mri_annual_max_kes__gte=models.F("mri_annual_min_kes"))
+                    & models.Q(mri_rate__gte=0)
+                    & models.Q(mri_rate__lte=100)
+                    & models.Q(mri_annual_threshold__gte=0)
+                    & models.Q(mri_deadline_day__gte=1)
+                    & models.Q(mri_deadline_day__lte=31)
+                    & models.Q(mri_withheld_deadline_day__gte=1)
+                    & models.Q(mri_withheld_deadline_day__lte=31)
+                    & models.Q(mri_agent_remittance_working_days__gte=1)
+                    & models.Q(mri_agent_remittance_working_days__lte=31)
+                    & models.Q(mri_self_filing_day_of_month__gte=1)
+                    & models.Q(mri_self_filing_day_of_month__lte=31)
+                    & models.Q(non_resident_wht_rate__gte=0)
+                    & models.Q(non_resident_wht_rate__lte=100)
+                    & models.Q(default_commission_rate__gte=0)
+                    & models.Q(default_commission_rate__lte=100)
+                    & models.Q(default_letting_fee_rate__gte=0)
+                    & models.Q(default_letting_fee_rate__lte=100)
+                    & models.Q(monthly_remittance_day__gte=1)
+                    & models.Q(monthly_remittance_day__lte=31)
+                    & models.Q(grace_period_days__lte=365)
+                ),
+                name="users_tax_config_values_valid",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if not self.verification_notice.strip():
+            raise ValidationError(
+                {"verification_notice": "Include the CPA-K/tax-advisor verification notice."}
+            )
+        if self.effective_to and self.effective_to < self.effective_from:
+            raise ValidationError({"effective_to": "The tax period end cannot precede its start."})
+        if self.vat_on_commission_mode not in {"exclusive", "inclusive"}:
+            raise ValidationError({"vat_on_commission_mode": "Choose VAT-exclusive or VAT-inclusive."})
+        if self.status == self.STATUS_APPROVED and (
+            self.approved_by_id is None
+            or self.approved_at is None
+        ):
+            raise ValidationError({"approved_by": "Active tax settings require a configuring actor and timestamp."})
+        if self.status == self.STATUS_REJECTED and (
+            self.rejected_by_id is None
+            or self.rejected_at is None
+            or self.rejected_by_id == self.configured_by_id
+            or not self.rejection_reason.strip()
+        ):
+            raise ValidationError({"rejected_by": "Rejected tax settings require a different reviewer and reason."})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.get(pk=self.pk)
+            immutable_fields = (
+                "agency_id",
+                "version",
+                "effective_from",
+                "vat_registered",
+                "vat_rate",
+                "vat_on_commission_mode",
+                "vat_deadline_day",
+                "mri_rate",
+                "mri_annual_min_kes",
+                "mri_annual_max_kes",
+                "mri_annual_threshold",
+                "mri_deadline_day",
+                "mri_withheld_deadline_day",
+                "mri_agent_remittance_working_days",
+                "mri_self_filing_day_of_month",
+                "non_resident_wht_rate",
+                "default_commission_rate",
+                "default_letting_fee_rate",
+                "monthly_remittance_day",
+                "grace_period_days",
+                "mri_filing_mode",
+                "verification_notice",
+                "configured_by_id",
+            )
+            if any(getattr(previous, field) != getattr(self, field) for field in immutable_fields):
+                raise ValidationError("Tax settings are immutable; create a new effective-dated version.")
+            is_closing_version = (
+                previous.status == self.STATUS_APPROVED
+                and self.status == self.STATUS_APPROVED
+                and previous.effective_to is None
+                and self.effective_to is not None
+                and self.approved_by_id == previous.approved_by_id
+                and self.approved_at == previous.approved_at
+                and self.rejected_by_id == previous.rejected_by_id
+                and self.rejected_at == previous.rejected_at
+                and self.rejection_reason == previous.rejection_reason
+            )
+            if not is_closing_version and (
+                previous.status != self.STATUS_PENDING
+                or self.status not in {self.STATUS_APPROVED, self.STATUS_REJECTED}
+            ):
+                raise ValidationError("Tax settings may only transition once from pending to approved or rejected.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Tax configuration versions cannot be deleted.")
+
+
+class LandlordDeficitCarryForward(models.Model):
+    landlord = models.ForeignKey("Landlord", on_delete=models.PROTECT, related_name="deficit_carry_forwards")
+    property = models.ForeignKey("Property", on_delete=models.PROTECT, related_name="deficit_carry_forwards")
+    period_start = models.DateField()
+    opening_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    deficit_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    recovered_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    closing_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    remittance = models.ForeignKey(
+        "LandlordRemittance",
+        on_delete=models.PROTECT,
+        related_name="deficit_carry_forwards",
+        blank=True,
+        null=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-period_start", "property_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["landlord", "property", "period_start"],
+                name="users_landlord_deficit_period_unique",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(opening_amount__gte=0)
+                    & models.Q(deficit_amount__gte=0)
+                    & models.Q(recovered_amount__gte=0)
+                    & models.Q(closing_amount__gte=0)
+                ),
+                name="users_landlord_deficit_amounts_nonnegative",
+            ),
+        ]
+
+
+class RemittanceBatch(models.Model):
+    STATUS_RUNNING = "running"
+    STATUS_COMPLETE = "complete"
+    STATUS_FAILED = "failed"
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="remittance_batches")
+    period_start = models.DateField()
+    period_end = models.DateField()
+    status = models.CharField(
+        max_length=12,
+        choices=((STATUS_RUNNING, "Running"), (STATUS_COMPLETE, "Complete"), (STATUS_FAILED, "Failed")),
+        default=STATUS_RUNNING,
+    )
+    started_at = models.DateTimeField()
+    completed_at = models.DateTimeField(blank=True, null=True)
+    error = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "period_start"], name="users_remittance_batch_period_unique"),
+        ]
+
+
+class RemittancePropertyLine(models.Model):
+    remittance = models.ForeignKey(
+        "LandlordRemittance",
+        on_delete=models.PROTECT,
+        related_name="property_lines",
+    )
+    property = models.ForeignKey("Property", on_delete=models.PROTECT, related_name="remittance_lines")
+    base_rent_collected = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    fixed_utilities_collected = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    metered_water_collected = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    other_collected = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    deposits_collected = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    commissionable_collected = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    waived_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    expenses_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    commission_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    tax_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    vat_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    etims_invoice_reference = models.CharField(max_length=100, blank=True)
+    opening_deficit = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    closing_deficit = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    net_payout = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    snapshot = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["property__name", "property_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["remittance", "property"],
+                name="users_remittance_property_unique",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(base_rent_collected__gte=0)
+                    & models.Q(fixed_utilities_collected__gte=0)
+                    & models.Q(metered_water_collected__gte=0)
+                    & models.Q(other_collected__gte=0)
+                    & models.Q(deposits_collected__gte=0)
+                    & models.Q(commissionable_collected__gte=0)
+                    & models.Q(waived_amount__gte=0)
+                    & models.Q(expenses_amount__gte=0)
+                    & models.Q(commission_amount__gte=0)
+                    & models.Q(tax_amount__gte=0)
+                    & models.Q(vat_amount__gte=0)
+                    & models.Q(opening_deficit__gte=0)
+                    & models.Q(closing_deficit__gte=0)
+                    & models.Q(net_payout__gte=0)
+                ),
+                name="users_remittance_property_amounts_nonnegative",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.remittance_id and self.property_id and self.remittance.landlord_id != self.property.landlord_id:
+            raise ValidationError({"property": "The property must belong to the remittance landlord."})
+
+
+class TaxFiling(models.Model):
+    TAX_VAT = "vat"
+    TAX_MRI_WITHHELD = "mri_withheld"
+    TAX_MRI_SELF_FILED = "mri_self_filed"
+    TAX_CHOICES = (
+        (TAX_VAT, "VAT"),
+        (TAX_MRI_WITHHELD, "MRI withheld"),
+        (TAX_MRI_SELF_FILED, "MRI self-filed"),
+    )
+    STATUS_DRAFT = "draft"
+    STATUS_READY = "ready"
+    STATUS_FILED = "filed"
+    STATUS_CHOICES = (
+        (STATUS_DRAFT, "Draft"),
+        (STATUS_READY, "Ready to file"),
+        (STATUS_FILED, "Filed"),
+    )
+
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="tax_filings")
+    tax_type = models.CharField(max_length=20, choices=TAX_CHOICES)
+    period_start = models.DateField()
+    period_end = models.DateField()
+    due_date = models.DateField()
+    taxable_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    tax_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    evidence_storage_key = models.CharField(max_length=500, blank=True)
+    receipt_reference = models.CharField(max_length=100, blank=True)
+    filed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="filed_tax_returns",
+        blank=True,
+        null=True,
+    )
+    filed_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-period_end", "tax_type"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["agency", "tax_type", "period_start", "period_end"],
+                name="users_tax_filing_period_unique",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(taxable_amount__gte=0) & models.Q(tax_amount__gte=0),
+                name="users_tax_filing_amounts_nonnegative",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.period_end < self.period_start:
+            raise ValidationError({"period_end": "The filing period end cannot precede its start."})
+        if self.status == self.STATUS_FILED and (
+            self.filed_by_id is None or self.filed_at is None or not self.receipt_reference.strip()
+        ):
+            raise ValidationError({"receipt_reference": "Filed returns require filing evidence and reference."})
+
+
+class PayrollRun(models.Model):
+    STATUS_DRAFT = "draft"
+    STATUS_PENDING = "pending_approval"
+    STATUS_APPROVED = "approved"
+    STATUS_PAID = "paid"
+    STATUS_CHOICES = (
+        (STATUS_DRAFT, "Draft"),
+        (STATUS_PENDING, "Pending approval"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_PAID, "Paid"),
+    )
+
+    agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="payroll_runs")
+    period_start = models.DateField()
+    period_end = models.DateField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    total_gross = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    total_deductions = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    total_net = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    prepared_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="prepared_payroll_runs",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="approved_payroll_runs",
+        blank=True,
+        null=True,
+    )
+    approved_at = models.DateTimeField(blank=True, null=True)
+    paid_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-period_start"]
+        constraints = [
+            models.UniqueConstraint(fields=["agency", "period_start"], name="users_payroll_period_unique"),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(total_gross__gte=0)
+                    & models.Q(total_deductions__gte=0)
+                    & models.Q(total_net__gte=0)
+                ),
+                name="users_payroll_totals_nonnegative",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.period_end < self.period_start:
+            raise ValidationError({"period_end": "The payroll period end cannot precede its start."})
+        if self.total_net != self.total_gross - self.total_deductions:
+            raise ValidationError({"total_net": "Net pay must equal gross less deductions."})
+        if self.status in {self.STATUS_APPROVED, self.STATUS_PAID} and (
+            not self.approved_by_id
+            or not self.approved_at
+            or self.approved_by_id == self.prepared_by_id
+        ):
+            raise ValidationError({"approved_by": "Payroll approval requires a different user."})
+
+
+class PayrollItem(models.Model):
+    run = models.ForeignKey(PayrollRun, on_delete=models.PROTECT, related_name="items")
+    staff_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="payroll_items",
+    )
+    gross_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    deductions = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    net_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    deduction_breakdown = models.JSONField(default=dict, blank=True)
+    payout_reference = models.CharField(max_length=100, blank=True)
+    paid_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["staff_user_id", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["run", "staff_user"], name="users_payroll_item_staff_unique"),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(gross_amount__gte=0)
+                    & models.Q(deductions__gte=0)
+                    & models.Q(net_amount__gte=0)
+                ),
+                name="users_payroll_item_amounts_nonnegative",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.net_amount != self.gross_amount - self.deductions:
+            raise ValidationError({"net_amount": "Net pay must equal gross less deductions."})
+
+
+class DepositRefundPayable(models.Model):
+    settlement = models.OneToOneField(
+        "MoveOutSettlement",
+        on_delete=models.PROTECT,
+        related_name="deposit_refund_payable",
+    )
+    landlord = models.ForeignKey(
+        "Landlord",
+        on_delete=models.PROTECT,
+        related_name="deposit_refund_payables",
+        blank=True,
+        null=True,
+    )
+    tenant = models.ForeignKey("Tenant", on_delete=models.PROTECT, related_name="deposit_refund_payables")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    status = models.CharField(
+        max_length=12,
+        choices=(("open", "Open"), ("paid", "Paid")),
+        default="open",
+    )
+    journal_entry = models.ForeignKey(
+        JournalEntry,
+        on_delete=models.PROTECT,
+        related_name="deposit_refund_payables",
+        blank=True,
+        null=True,
+    )
+    paid_at = models.DateTimeField(blank=True, null=True)
+    payout_reference = models.CharField(max_length=100, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="users_deposit_refund_amount_positive"),
+        ]
+
+
+class TenantExitReceivable(models.Model):
+    settlement = models.OneToOneField(
+        "MoveOutSettlement",
+        on_delete=models.PROTECT,
+        related_name="exit_receivable",
+    )
+    tenant = models.ForeignKey("Tenant", on_delete=models.PROTECT, related_name="exit_receivables")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    amount_collected = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    journal_entry = models.ForeignKey(
+        JournalEntry,
+        on_delete=models.PROTECT,
+        related_name="tenant_exit_receivables",
+        blank=True,
+        null=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0) & models.Q(amount_collected__gte=0),
+                name="users_exit_receivable_amounts_valid",
+            ),
+        ]
+
     def __str__(self):
         return f"Settings for {self.agency}"
 
@@ -155,6 +1090,13 @@ class ManagementAgreement(models.Model):
         on_delete=models.PROTECT,
         related_name="management_agreements",
     )
+    property = models.ForeignKey(
+        "Property",
+        on_delete=models.PROTECT,
+        related_name="management_agreements",
+        blank=True,
+        null=True,
+    )
     effective_from = models.DateField()
     effective_to = models.DateField(blank=True, null=True)
     commission_model = models.CharField(max_length=50)
@@ -181,6 +1123,8 @@ class ManagementAgreement(models.Model):
 
     def clean(self):
         super().clean()
+        if self.property_id and self.property.landlord_id != self.landlord_id:
+            raise ValidationError({"property": "The property must belong to this agreement's landlord."})
         if self.effective_to and self.effective_to < self.effective_from:
             raise ValidationError(
                 {"effective_to": "The agreement end date cannot be before its start date."}
@@ -233,6 +1177,8 @@ class LandlordRemittance(models.Model):
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
         related_name="prepared_landlord_remittances",
+        blank=True,
+        null=True,
     )
     reviewed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -309,6 +1255,14 @@ class LandlordRemittance(models.Model):
 
 
 class Property(models.Model):
+    TAX_CLASSIFICATION_UNCLASSIFIED = "unclassified"
+    TAX_CLASSIFICATION_RESIDENTIAL = "residential"
+    TAX_CLASSIFICATION_COMMERCIAL = "commercial"
+    TAX_CLASSIFICATION_CHOICES = (
+        (TAX_CLASSIFICATION_UNCLASSIFIED, "Unclassified"),
+        (TAX_CLASSIFICATION_RESIDENTIAL, "Residential"),
+        (TAX_CLASSIFICATION_COMMERCIAL, "Commercial"),
+    )
     BILLING_MODE_METERED_WATER = "metered_water"
     BILLING_MODE_FIXED_UTILITIES = "fixed_utilities"
     BILLING_MODE_CHOICES = (
@@ -326,6 +1280,11 @@ class Property(models.Model):
     )
     name = models.CharField(max_length=255)
     property_type = models.CharField(max_length=100)
+    tax_classification = models.CharField(
+        max_length=20,
+        choices=TAX_CLASSIFICATION_CHOICES,
+        default=TAX_CLASSIFICATION_UNCLASSIFIED,
+    )
     location = models.CharField(max_length=255)
     address = models.CharField(max_length=255, blank=True)
     currency_code = models.CharField(
@@ -1060,10 +2019,12 @@ class PropertyExpense(models.Model):
     )
     STATUS_SUBMITTED = "submitted"
     STATUS_APPROVED = "approved"
+    STATUS_PAID = "paid"
     STATUS_REJECTED = "rejected"
     STATUS_CHOICES = (
         (STATUS_SUBMITTED, "Submitted"),
         (STATUS_APPROVED, "Approved"),
+        (STATUS_PAID, "Paid"),
         (STATUS_REJECTED, "Rejected"),
     )
 
@@ -1085,6 +2046,8 @@ class PropertyExpense(models.Model):
     recurrence = models.CharField(max_length=20, choices=RECURRENCE_CHOICES, default=RECURRENCE_ONE_OFF)
     effective_from = models.DateField()
     effective_to = models.DateField(blank=True, null=True)
+    expense_period = models.DateField(blank=True, null=True)
+    receipt_storage_key = models.CharField(max_length=500, blank=True)
     next_due_date = models.DateField(blank=True, null=True)
     submitted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -1099,6 +2062,22 @@ class PropertyExpense(models.Model):
         null=True,
     )
     approved_at = models.DateTimeField(blank=True, null=True)
+    paid_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="paid_property_expenses",
+        blank=True,
+        null=True,
+    )
+    paid_at = models.DateTimeField(blank=True, null=True)
+    payment_reference = models.CharField(max_length=100, blank=True)
+    journal_entry = models.OneToOneField(
+        "JournalEntry",
+        on_delete=models.PROTECT,
+        related_name="property_expense",
+        blank=True,
+        null=True,
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_SUBMITTED)
     rejection_reason = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -1123,6 +2102,10 @@ class PropertyExpense(models.Model):
             raise ValidationError({"next_due_date": "One-off expenses cannot have a next due date."})
         if self.recurrence != self.RECURRENCE_ONE_OFF and self.next_due_date is None:
             raise ValidationError({"next_due_date": "Recurring expenses require a next due date."})
+        if self.status == self.STATUS_PAID and (
+            self.paid_by_id is None or self.paid_at is None or not self.payment_reference.strip()
+        ):
+            raise ValidationError({"payment_reference": "Paid expenses require payout details."})
         if self.vendor_id and self.vendor.branch_id != self.property.branch_id:
             raise ValidationError({"vendor": "The vendor must belong to the property branch."})
         if self.status == self.STATUS_APPROVED and (
@@ -2036,7 +3019,7 @@ class InvoiceWaiverRequest(models.Model):
     STATUS_APPROVED = "approved"
     STATUS_REJECTED = "rejected"
     STATUS_CHOICES = (
-        (STATUS_PENDING, "Pending Director approval"),
+        (STATUS_PENDING, "Pending approval"),
         (STATUS_APPROVED, "Approved"),
         (STATUS_REJECTED, "Rejected"),
     )
@@ -2150,8 +3133,32 @@ class BillingNotification(models.Model):
 
 
 class InvoiceLine(models.Model):
+    CATEGORY_BASE_RENT = "base_rent"
+    CATEGORY_FIXED_UTILITY = "fixed_utility"
+    CATEGORY_METERED_WATER = "metered_water"
+    CATEGORY_SECURITY_DEPOSIT = "security_deposit"
+    CATEGORY_UTILITY_DEPOSIT = "utility_deposit"
+    CATEGORY_LETTING_FEE = "letting_fee"
+    CATEGORY_LATE_PENALTY = "late_penalty"
+    CATEGORY_OTHER = "other"
+    CATEGORY_CHOICES = (
+        (CATEGORY_BASE_RENT, "Base rent"),
+        (CATEGORY_FIXED_UTILITY, "Fixed utility"),
+        (CATEGORY_METERED_WATER, "Metered water"),
+        (CATEGORY_SECURITY_DEPOSIT, "Security deposit"),
+        (CATEGORY_UTILITY_DEPOSIT, "Utility deposit"),
+        (CATEGORY_LETTING_FEE, "Letting fee"),
+        (CATEGORY_LATE_PENALTY, "Late penalty"),
+        (CATEGORY_OTHER, "Other"),
+    )
+
     invoice = models.ForeignKey(Invoice, on_delete=models.PROTECT, related_name="lines")
     charge_type = models.CharField(max_length=20)
+    charge_category = models.CharField(
+        max_length=30,
+        choices=CATEGORY_CHOICES,
+        default=CATEGORY_OTHER,
+    )
     description = models.CharField(max_length=255)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     metadata = models.JSONField(default=dict, blank=True)
@@ -2254,6 +3261,13 @@ class Payment(models.Model):
 class PaymentAllocation(models.Model):
     payment = models.ForeignKey(Payment, on_delete=models.PROTECT, related_name="allocations")
     invoice = models.ForeignKey(Invoice, on_delete=models.PROTECT, related_name="payment_allocations")
+    invoice_line = models.ForeignKey(
+        InvoiceLine,
+        on_delete=models.PROTECT,
+        related_name="payment_allocations",
+        blank=True,
+        null=True,
+    )
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -2535,6 +3549,56 @@ class MoveOutSettlement(models.Model):
             or (self.refund_amount > 0 and not self.payout_reference)
         ):
             raise ValidationError({"payout_reference": "Paid settlements require a payout date and recorder; refunds also require a reference."})
+
+
+class MoveOutRefundInvoice(models.Model):
+    STATUS_ISSUED = "issued"
+    STATUS_PAID = "paid"
+    STATUS_VOID = "void"
+    STATUS_CHOICES = (
+            (STATUS_ISSUED, "Issued"),
+            (STATUS_PAID, "Paid"),
+            (STATUS_VOID, "Void"),
+    )
+
+    settlement = models.ForeignKey(
+            MoveOutSettlement,
+            on_delete=models.PROTECT,
+            related_name="refund_invoices",
+    )
+    number = models.CharField(max_length=50, unique=True)
+    revision = models.PositiveSmallIntegerField(default=1)
+    refund_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=STATUS_ISSUED)
+    issued_at = models.DateTimeField()
+    issued_by = models.ForeignKey(
+            settings.AUTH_USER_MODEL,
+            on_delete=models.PROTECT,
+            related_name="issued_move_out_refund_invoices",
+    )
+    payout_reference = models.CharField(max_length=100, blank=True)
+    payout_date = models.DateField(blank=True, null=True)
+    paid_by = models.ForeignKey(
+            settings.AUTH_USER_MODEL,
+            on_delete=models.PROTECT,
+            related_name="paid_move_out_refund_invoices",
+            blank=True,
+            null=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+            ordering = ["-issued_at", "-id"]
+            constraints = [
+                models.UniqueConstraint(
+                    fields=["settlement", "revision"],
+                    name="users_moveoutrefund_settlement_revision_unique",
+                ),
+                models.CheckConstraint(
+                    condition=models.Q(refund_amount__gt=0),
+                    name="users_moveoutrefund_amount_positive",
+                ),
+            ]
 
 
 class BankStatementImport(models.Model):
@@ -3268,6 +4332,31 @@ class MoveInPayment(models.Model):
         ]
 
 
+class MoveInPaymentAllocation(models.Model):
+    payment = models.ForeignKey(
+        MoveInPayment,
+        on_delete=models.PROTECT,
+        related_name="charge_allocations",
+    )
+    charge_category = models.CharField(max_length=30, choices=InvoiceLine.CATEGORY_CHOICES)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    description = models.CharField(max_length=255, blank=True)
+    etims_invoice_reference = models.CharField(max_length=100, blank=True)
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name="users_movein_payment_allocation_positive",
+            ),
+            models.UniqueConstraint(
+                fields=["payment", "charge_category", "description"],
+                name="users_movein_payment_category_description_unique",
+            ),
+        ]
+
+
 class Tenant(models.Model):
     INDIVIDUAL = "individual"
     COMPANY = "company"
@@ -3354,6 +4443,83 @@ class Tenant(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class TenantBlacklistReview(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_REJECTED = "rejected"
+    STATUS_CHOICES = (
+        (STATUS_PENDING, "Pending review"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_REJECTED, "Rejected"),
+    )
+
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.PROTECT,
+        related_name="blacklist_reviews",
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="tenant_blacklist_reviews_requested",
+    )
+    reason = models.TextField()
+    evidence_summary = models.TextField()
+    status = models.CharField(
+        max_length=16,
+        choices=STATUS_CHOICES,
+        default=STATUS_PENDING,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="tenant_blacklist_reviews_decided",
+        blank=True,
+        null=True,
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    decision_reason = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant"],
+                condition=models.Q(status="pending"),
+                name="users_tenant_blacklist_one_pending",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        if not self.reason.strip():
+            raise ValidationError({"reason": "A reason is required."})
+        if not self.evidence_summary.strip():
+            raise ValidationError({"evidence_summary": "An evidence summary is required."})
+        if self.status == self.STATUS_PENDING:
+            if self.reviewed_by_id or self.reviewed_at:
+                raise ValidationError(
+                    {"reviewed_by": "Pending reviews cannot contain decision details."}
+                )
+        elif not self.reviewed_by_id or not self.reviewed_at:
+            raise ValidationError(
+                {"reviewed_by": "Decided reviews require reviewer and timestamp details."}
+            )
+        if self.reviewed_by_id == self.requested_by_id:
+            raise ValidationError(
+                {"reviewed_by": "The requester cannot review their own blacklist request."}
+            )
+        if self.status == self.STATUS_REJECTED and not self.decision_reason.strip():
+            raise ValidationError(
+                {"decision_reason": "A reason is required when rejecting a request."}
+            )
+
+    def __str__(self):
+        return f"Blacklist review for {self.tenant}"
 
 
 class TenantDocument(models.Model):

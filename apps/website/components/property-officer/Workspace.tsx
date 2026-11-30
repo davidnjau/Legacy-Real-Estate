@@ -26,6 +26,7 @@ import LeadViewingManager from './LeadViewingManager';
 import LegacyImportManager from './LegacyImportManager';
 import MigrationLedger from './MigrationLedger';
 import MonthlyPropertyLedger from './MonthlyPropertyLedger';
+import PropertySettlementLedger from './PropertySettlementLedger';
 import { PortalLoading, PortalPagination, usePortalPagination } from './PortalUI';
 
 type PropertyRecord = {
@@ -424,6 +425,8 @@ export default function PropertyOfficerDashboardPage() {
   if (selectedPage === 'imports') return <LegacyImportManager />;
   if (selectedPage === 'ledger') return <MigrationLedger />;
   if (selectedPage === 'monthly-ledger') return <MonthlyPropertyLedger />;
+  if (selectedPage === 'move-in-ledger') return <PropertySettlementLedger mode="move-in" />;
+  if (selectedPage === 'move-out-ledger') return <PropertySettlementLedger mode="move-out" />;
   if (selectedPage === 'leases') return <TenancyRegister />;
   return <PropertyOfficerOverview />;
 }

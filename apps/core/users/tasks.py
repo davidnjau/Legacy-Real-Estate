@@ -1,7 +1,9 @@
 import calendar
+import logging
 from datetime import date, time, timedelta
 
 from celery import shared_task
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -13,7 +15,10 @@ from users.billing import (
     water_reading_status,
 )
 from users.payment_allocations import apply_tenant_credit
+from users.financial_ledger import lock_accounting_period
+from users.financial_remittances import generate_monthly_remittances
 from users.models import (
+    Agency,
     BillingNotification,
     Invoice,
     Property,
@@ -29,6 +34,7 @@ from users.water_readings import caretaker_water_readings_open_date
 
 
 PROPERTY_OFFICER_ROLE = "Property Officer / Agent"
+logger = logging.getLogger(__name__)
 
 
 def _next_month(period_start):
@@ -328,3 +334,57 @@ def run_monthly_billing_cycle():
     summary["drafts_published"] = published
     summary["held"].extend(publication_holds)
     return summary
+
+
+@shared_task(name="users.tasks.lock_monthly_accounting_periods")
+def lock_monthly_accounting_periods():
+    today = timezone.localdate()
+    previous_month = today.replace(day=1) - timedelta(days=1)
+    period_start = previous_month.replace(day=1)
+    period_end = previous_month
+    result = {"locked": [], "blocked": []}
+    for agency in Agency.objects.filter(is_active=True).order_by("id"):
+        try:
+            lock_accounting_period(
+                agency=agency,
+                period_start=period_start,
+                period_end=period_end,
+            )
+        except ValidationError as exc:
+            logger.error(
+                "Could not lock %s accounting period %s: %s",
+                agency.name,
+                period_start,
+                exc,
+            )
+            result["blocked"].append({"agency_id": agency.pk, "error": str(exc)})
+        else:
+            result["locked"].append(agency.pk)
+    return result
+
+
+@shared_task(name="users.tasks.generate_monthly_remittances")
+def run_monthly_remittance_generation():
+    today = timezone.localdate()
+    previous_month = today.replace(day=1) - timedelta(days=1)
+    period_start = previous_month.replace(day=1)
+    result = {"generated": [], "blocked": []}
+    for agency in Agency.objects.filter(is_active=True).order_by("id"):
+        try:
+            batch = generate_monthly_remittances(
+                agency=agency,
+                period_start=period_start,
+            )
+        except ValidationError as exc:
+            logger.error(
+                "Could not generate remittances for %s period %s: %s",
+                agency.name,
+                period_start,
+                exc,
+            )
+            result["blocked"].append({"agency_id": agency.pk, "error": str(exc)})
+        else:
+            result["generated"].append(
+                {"agency_id": agency.pk, "batch_id": batch.pk, "status": batch.status}
+            )
+    return result

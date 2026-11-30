@@ -29,8 +29,8 @@ from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.core.validators import validate_email
 from django.db import DatabaseError, IntegrityError, models, transaction
-from django.db.models import Count, DecimalField, F, OuterRef, Q, Subquery, Sum, Value
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models import Count, DecimalField, Exists, F, OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.http import HttpResponse, JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
@@ -49,6 +49,24 @@ from users.arrears import (
     is_migration_opening_balance_invoice,
 )
 from users.audit import record_audit_event
+from users.financial_categories import charge_category_for
+from users.financial_policies import (
+    approve_agreement_terms as approve_agreement_terms_service,
+    next_month_start,
+    propose_agreement_terms as propose_agreement_terms_service,
+    reject_agreement_terms as reject_agreement_terms_service,
+)
+from users.financial_payments import post_tenant_payment_accounting
+from users.financial_remittances import (
+    record_landlord_remittance_payout as post_landlord_remittance_payout,
+    record_move_out_payout_accounting,
+    record_property_expense_payment,
+)
+from users.move_in_accounting import (
+    allocate_move_in_invoice_payment,
+    first_month_rent_amount,
+    post_move_in_payment,
+)
 from users.billing import (
     generate_monthly_invoice,
     month_end,
@@ -60,6 +78,7 @@ from users.email import email_delivery_is_configured, send_email
 from users.legacy_imports import import_legacy_data
 from users.models import (
     AgencyMembership,
+    AgreementTermVersion,
     Announcement,
     ArrearsPaymentPlan,
     ArrearsPaymentPlanInstalment,
@@ -73,6 +92,7 @@ from users.models import (
     DemandLetter,
     DepositAccount,
     DepositEntry,
+    DepositRefundPayable,
     DirectorActivationChallenge,
     Floor,
     Invoice,
@@ -95,6 +115,7 @@ from users.models import (
     MoveInPayment,
     MoveInSettlement,
     MoveOutNotice,
+    MoveOutRefundInvoice,
     MoveOutSettlement,
     MpesaCallback,
     Payment,
@@ -116,10 +137,13 @@ from users.models import (
     StaffActivationChallenge,
     Tenancy,
     Tenant,
+    TenantExitReceivable,
     TenantActivationChallenge,
     TenantCredit,
+    TenantBlacklistReview,
     TenantDocument,
     TOTPLoginChallenge,
+    TaxConfiguration,
     Unit,
     UnitCharge,
     UnitReservation,
@@ -981,6 +1005,17 @@ def _staff_self_tenancy_error(request, tenant):
     return None
 
 
+def _staff_self_landlord_error(request, landlord):
+    if landlord is not None and landlord.portal_user_id == request.user.pk:
+        return _problem(
+            403,
+            "Personal property action denied",
+            "Another staff member must review decisions affecting your own property.",
+            "staff-self-landlord-action-denied",
+        )
+    return None
+
+
 def _agency_account_membership(profile, user, agency):
     has_role_memberships = profile.agency_memberships.filter(
         roles__isnull=False
@@ -1007,9 +1042,7 @@ def _accessible_branches(user):
 MANAGER_ROLE_NAMES = (SUPER_ADMIN_ROLE, BRANCH_MANAGER_ROLE)
 
 
-def _has_manager_access(user):
-    if user.is_superuser:
-        return True
+def _has_explicit_manager_access(user):
     profile = getattr(user, "profile", None)
     return bool(
         profile
@@ -1019,6 +1052,10 @@ def _has_manager_access(user):
             roles__name__in=MANAGER_ROLE_NAMES,
         ).exists()
     )
+
+
+def _has_manager_access(user):
+    return user.is_superuser or _has_explicit_manager_access(user)
 
 
 def _has_director_access(user):
@@ -1044,6 +1081,700 @@ def _accessible_manager_tenants(user):
     return Tenant.objects.filter(
         branch__in=_accessible_manager_branches(user),
         is_provisional=False,
+    )
+
+
+def _manager_portal_scope(request, body=None):
+    if not request.user.is_authenticated:
+        return None, [], _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_manager_access(request.user):
+        return None, [], _problem(403, "Permission denied", "Manager access is required.", "manager-portal-access-denied")
+
+    branches = _accessible_manager_branches(request.user).select_related("agency")
+    branch_id = request.GET.get("branch_id")
+    if branch_id in (None, "") and isinstance(body, dict):
+        branch_id = body.get("branch_id")
+    if branch_id not in (None, ""):
+        try:
+            branch_id = int(branch_id)
+        except (TypeError, ValueError):
+            return None, [], _problem(400, "Invalid branch", "branch_id must be an integer.", "invalid-branch")
+        branch = branches.filter(pk=branch_id).first()
+        if branch is None:
+            return None, [], _problem(404, "Branch not found", "The branch is unavailable or outside your access scope.", "branch-not-found")
+    else:
+        branch = branches.order_by("name", "pk").first()
+    if branch is None:
+        return None, [], _problem(403, "Branch access required", "No manager branch has been assigned to this account.", "manager-branch-access-denied")
+    branch_rows = list(branches.order_by("name", "pk").values("id", "name", "town"))
+    return branch, branch_rows, None
+
+
+def _manager_optional_branch_id(request):
+    raw_branch_id = request.GET.get("branch_id")
+    if raw_branch_id in (None, ""):
+        return None, None
+    try:
+        branch_id = int(raw_branch_id)
+    except (TypeError, ValueError):
+        return None, _problem(400, "Invalid branch", "branch_id must be an integer.", "invalid-branch")
+    if not _accessible_manager_branches(request.user).filter(pk=branch_id).exists():
+        return None, _problem(404, "Branch not found", "The branch is unavailable or outside your access scope.", "branch-not-found")
+    return branch_id, None
+
+
+def _manager_report_range(request):
+    today = timezone.localdate()
+    month_start = today.replace(day=1)
+    try:
+        start = date.fromisoformat(request.GET.get("from", month_start.isoformat()))
+        end = date.fromisoformat(request.GET.get("to", today.isoformat()))
+    except (TypeError, ValueError):
+        return None, None, _problem(400, "Invalid report range", "from and to must be valid dates.", "invalid-report-range")
+    if end < start:
+        return None, None, _problem(400, "Invalid report range", "to cannot be before from.", "invalid-report-range")
+    if (end - start).days > 366:
+        return None, None, _problem(400, "Invalid report range", "Reports are limited to a 367-day range.", "invalid-report-range")
+    return start, end, None
+
+
+def _manager_next_month(year, month):
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def _manager_next_cutoff(now, kind):
+    def cutoff_day(year, month):
+        if kind == "billing":
+            if month == 2:
+                return 28 if calendar.isleap(year) else 27
+            return 30
+        return 9 if kind == "remittance_lock" else 10
+
+    def cutoff_time():
+        if kind == "remittance_lock":
+            return 23, 59, 59
+        if kind == "payout":
+            return 0, 5, 0
+        return 23, 59, 59
+
+    year, month = now.year, now.month
+    hour, minute, second = cutoff_time()
+    due = timezone.make_aware(
+        datetime(year, month, cutoff_day(year, month), hour, minute, second),
+        timezone.get_current_timezone(),
+    )
+    if due <= now:
+        year, month = _manager_next_month(year, month)
+        due = timezone.make_aware(
+            datetime(year, month, cutoff_day(year, month), hour, minute, second),
+            timezone.get_current_timezone(),
+        )
+    seconds_remaining = max(0, int((due - now).total_seconds()))
+    days, remainder = divmod(seconds_remaining, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return {
+        "due_at": due.isoformat(),
+        "seconds_remaining": seconds_remaining,
+        "countdown": {"days": days, "hours": hours, "minutes": minutes, "seconds": seconds},
+    }
+
+
+def _manager_vacancy_rows(branch, today):
+    units = list(
+        Unit.objects.filter(property__branch=branch)
+        .exclude(status__in=(Unit.STATUS_DRAFT, Unit.STATUS_ARCHIVED))
+        .select_related("property")
+        .order_by("property__name", "code", "pk")
+    )
+    if not units:
+        return []
+
+    unit_ids = [unit.pk for unit in units]
+    latest_active = {}
+    for tenancy in (
+        Tenancy.objects.filter(unit_id__in=unit_ids, status=Tenancy.STATUS_ACTIVE)
+        .select_related("tenant")
+        .order_by("-start_date", "-pk")
+    ):
+        latest_active.setdefault(tenancy.unit_id, tenancy)
+    latest_ended = {}
+    for tenancy in (
+        Tenancy.objects.filter(unit_id__in=unit_ids, status=Tenancy.STATUS_ENDED)
+        .select_related("tenant")
+        .order_by("-end_date", "-pk")
+    ):
+        latest_ended.setdefault(tenancy.unit_id, tenancy)
+    move_ins = {}
+    for settlement in (
+        MoveInSettlement.objects.filter(
+            unit_id__in=unit_ids,
+            status__in=MoveInSettlement.OPEN_STATUSES,
+        )
+        .order_by("-created_at", "-pk")
+    ):
+        move_ins.setdefault(settlement.unit_id, settlement)
+
+    rows = []
+    for unit in units:
+        if unit.status not in {Unit.STATUS_VACANT, Unit.STATUS_BOOKED, Unit.STATUS_NOTICE_GIVEN}:
+            continue
+        ended_tenancy = latest_ended.get(unit.pk)
+        vacant_since = (
+            ended_tenancy.end_date or ended_tenancy.updated_at.date()
+            if ended_tenancy
+            else unit.created_at.date()
+        )
+        days_vacant = max(0, (today - vacant_since).days)
+        active_tenancy = latest_active.get(unit.pk)
+        settlement = move_ins.get(unit.pk)
+        rows.append(
+            {
+                "unit_id": unit.pk,
+                "property_id": unit.property_id,
+                "property_name": unit.property.name,
+                "unit_code": unit.code,
+                "status": unit.status,
+                "vacant_since": vacant_since.isoformat() if unit.status == Unit.STATUS_VACANT else None,
+                "days_vacant": days_vacant if unit.status == Unit.STATUS_VACANT else None,
+                "prolonged_vacancy": unit.status == Unit.STATUS_VACANT and days_vacant >= 30,
+                "tenant_name": active_tenancy.tenant.name if active_tenancy else None,
+                "notice_end_date": active_tenancy.end_date.isoformat() if active_tenancy and active_tenancy.end_date else None,
+                "expected_move_in_date": settlement.expected_move_in_date.isoformat() if settlement else None,
+                "move_in_status": settlement.status if settlement else None,
+            }
+        )
+    return rows
+
+
+def _manager_cash_collector_name(row):
+    return (
+        row.get("collected_by__profile__name")
+        or " ".join(
+            part for part in (
+                row.get("collected_by__first_name"),
+                row.get("collected_by__last_name"),
+            ) if part
+        )
+        or row.get("collected_by__email")
+        or "Unassigned"
+    )
+
+
+@require_GET
+def manager_dashboard(request):
+    branch, branches, error = _manager_portal_scope(request)
+    if error:
+        return error
+
+    today = timezone.localdate()
+    month_start = today.replace(day=1)
+    units = Unit.objects.filter(property__branch=branch).exclude(
+        status__in=(Unit.STATUS_DRAFT, Unit.STATUS_ARCHIVED)
+    )
+    unit_count = units.count()
+    occupied_count = units.filter(
+        status__in=(Unit.STATUS_OCCUPIED, Unit.STATUS_NOTICE_GIVEN)
+    ).count()
+    invoice_scope = Invoice.objects.filter(
+        branch=branch,
+        status=Invoice.STATUS_ISSUED,
+        invoice_type=Invoice.TYPE_STANDARD,
+        period_start__range=(month_start, today),
+    )
+    expected = invoice_scope.aggregate(total=Sum("total"))["total"] or Decimal("0.00")
+    collected = PaymentAllocation.objects.filter(
+        invoice__in=invoice_scope
+    ).exclude(
+        payment__instrument_status__in=(
+            Payment.INSTRUMENT_PENDING,
+            Payment.INSTRUMENT_BOUNCED,
+        )
+    ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+
+    arrears = arrears_for_accessible_invoices(
+        Invoice.objects.filter(
+            tenancy__unit__property__branch=branch,
+            status=Invoice.STATUS_ISSUED,
+        ).select_related("tenancy__tenant", "tenancy__unit__property"),
+        today,
+    )
+    active_arrears = sum((item["total_due"] for item in arrears), Decimal("0.00"))
+    overdue_30_plus = sum(
+        (item["total_due"] for item in arrears if item["days_overdue"] >= 30),
+        Decimal("0.00"),
+    )
+
+    cash_payments = Payment.objects.filter(
+        source=Payment.SOURCE_CASH,
+        tenant__branch=branch,
+        received_at__date=today,
+    ).exclude(instrument_status__in=(Payment.INSTRUMENT_PENDING, Payment.INSTRUMENT_BOUNCED))
+    cash_total = cash_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+    cash_by_user = [
+        {
+            "user_id": row["collected_by_id"],
+            "user_name": _manager_cash_collector_name(row),
+            "amount": str(row["total"] or Decimal("0.00")),
+            "count": row["count"],
+        }
+        for row in cash_payments.values(
+            "collected_by_id",
+            "collected_by__profile__name",
+            "collected_by__first_name",
+            "collected_by__last_name",
+            "collected_by__email",
+        ).annotate(total=Sum("amount"), count=Count("pk")).order_by("collected_by_id")
+    ]
+
+    approvals = {
+        "remittances": LandlordRemittance.objects.filter(
+            landlord__branch=branch,
+            status=LandlordRemittance.STATUS_AWAITING_APPROVAL,
+        ).count(),
+        "move_out_refunds": MoveOutSettlement.objects.filter(
+            tenancy__unit__property__branch=branch,
+            status=MoveOutSettlement.STATUS_AWAITING_APPROVAL,
+        ).count(),
+        "waivers": InvoiceWaiverRequest.objects.filter(
+            unit__property__branch=branch,
+            status=InvoiceWaiverRequest.STATUS_PENDING,
+        ).count(),
+        "agreement_terms": AgreementTermVersion.objects.filter(
+            management_agreement__landlord__branch=branch,
+            status="pending",
+        ).count(),
+        "blacklist_reviews": TenantBlacklistReview.objects.filter(
+            tenant__branch=branch,
+            status=TenantBlacklistReview.STATUS_PENDING,
+        ).count(),
+    }
+    approvals["total"] = sum(approvals.values())
+    now = timezone.localtime()
+    return JsonResponse(
+        {
+            "manager_name": (
+                getattr(getattr(request.user, "profile", None), "name", "")
+                or request.user.get_full_name()
+                or request.user.get_username()
+            ),
+            "branches": branches,
+            "branch_id": branch.pk,
+            "branch_name": branch.name,
+            "town": branch.town,
+            "as_of": now.isoformat(),
+            "metrics": {
+                "occupancy_percent": round(occupied_count * 100 / unit_count, 1) if unit_count else 0,
+                "occupied_units": occupied_count,
+                "total_units": unit_count,
+                "expected_rent": str(expected),
+                "collected_rent": str(collected),
+                "active_arrears": str(active_arrears),
+                "overdue_30_plus": str(overdue_30_plus),
+                "vacant_units": units.filter(status=Unit.STATUS_VACANT).count(),
+                "booked_units": units.filter(status=Unit.STATUS_BOOKED).count(),
+                "today_cash": str(cash_total),
+                "cash_by_user": cash_by_user,
+            },
+            "pending_approvals": approvals,
+            "cutoffs": {
+                "remittance_lock": _manager_next_cutoff(now, "remittance_lock"),
+                "payout": _manager_next_cutoff(now, "payout"),
+                "billing": _manager_next_cutoff(now, "billing"),
+            },
+        }
+    )
+
+
+@require_GET
+def manager_operations(request):
+    branch, branches, error = _manager_portal_scope(request)
+    if error:
+        return error
+
+    today = timezone.localdate()
+    invoices = Invoice.objects.filter(
+        tenancy__unit__property__branch=branch,
+        status=Invoice.STATUS_ISSUED,
+    ).select_related("tenancy__tenant", "tenancy__unit__property")
+    arrears_items = arrears_for_accessible_invoices(invoices, today)
+    invoice_ids = [item["invoice"].pk for item in arrears_items]
+    tenancy_ids = [item["invoice"].tenancy_id for item in arrears_items]
+    demand_letters = {}
+    for letter in DemandLetter.objects.filter(
+        invoice_id__in=invoice_ids
+    ).order_by("-created_at", "-pk"):
+        demand_letters.setdefault(letter.invoice_id, letter)
+    active_plans = {
+        plan.tenancy_id: plan
+        for plan in ArrearsPaymentPlan.objects.filter(
+            tenancy_id__in=tenancy_ids,
+            status=ArrearsPaymentPlan.STATUS_ACTIVE,
+        )
+    }
+    escalation_events = {}
+    if invoice_ids:
+        for event in AuditLog.objects.filter(
+            agency=branch.agency,
+            action="arrears.distress_escalated",
+            entity="Invoice",
+            new_values__branch_id=branch.pk,
+            new_values__invoice_id__in=invoice_ids,
+        ).order_by("-timestamp", "-pk"):
+            values = event.new_values or {}
+            escalation_events.setdefault(values.get("invoice_id"), values)
+    arrears_rows = []
+    for item in arrears_items:
+        invoice = item["invoice"]
+        letter = demand_letters.get(invoice.pk)
+        plan = active_plans.get(invoice.tenancy_id)
+        arrears_rows.append(
+            {
+                **_arrears_payload(item),
+                "property_id": invoice.tenancy.unit.property_id,
+                "property_name": invoice.tenancy.unit.property.name,
+                "unit_code": invoice.tenancy.unit.code,
+                "demand_letter": (
+                    {
+                        "id": letter.pk,
+                        "reference": letter.reference,
+                        "issued_on": letter.issued_on.isoformat(),
+                        "due_on": letter.due_on.isoformat(),
+                    }
+                    if letter else None
+                ),
+                "active_payment_plan_id": plan.pk if plan else None,
+                "distress_escalation": escalation_events.get(invoice.pk),
+            }
+        )
+
+    vacancy_rows = _manager_vacancy_rows(branch, today)
+    maintenance = []
+    for ticket in (
+        MaintenanceTicket.objects.filter(property__branch=branch)
+        .exclude(status__in=(MaintenanceTicket.STATUS_COMPLETED, MaintenanceTicket.STATUS_CLOSED))
+        .select_related("property", "unit", "assigned_to__profile")
+        .prefetch_related("quotations")
+        .order_by("created_at", "pk")
+    ):
+        maintenance.append(
+            {
+                "id": ticket.pk,
+                "property_name": ticket.property.name,
+                "unit_code": ticket.unit.code if ticket.unit_id else None,
+                "title": ticket.title,
+                "category": ticket.category,
+                "priority": ticket.priority,
+                "status": ticket.status,
+                "assigned_to": (
+                    ticket.assigned_to.profile.name
+                    if ticket.assigned_to_id and hasattr(ticket.assigned_to, "profile")
+                    else None
+                ),
+                "created_at": ticket.created_at.isoformat(),
+                "open_days": max(0, (today - timezone.localtime(ticket.created_at).date()).days),
+                "aged_7_days": (today - timezone.localtime(ticket.created_at).date()).days >= 7,
+                "quotation_count": ticket.quotations.count(),
+                "awaiting_landlord_approval": ticket.status == MaintenanceTicket.STATUS_AWAITING_LANDLORD_APPROVAL,
+            }
+        )
+
+    open_inspections = []
+    for inspection in (
+        PropertyInspection.objects.filter(
+            property__branch=branch,
+            status__in=(PropertyInspection.STATUS_SCHEDULED, PropertyInspection.STATUS_IN_PROGRESS),
+        )
+        .select_related("property", "unit", "responsible_staff__profile")
+        .order_by("scheduled_for", "pk")
+    ):
+        pending_checks = sum(
+            1 for row in inspection.checklist
+            if isinstance(row, dict) and row.get("status", "pending") == "pending"
+        )
+        scheduled_local = timezone.localtime(inspection.scheduled_for)
+        open_inspections.append(
+            {
+                "id": inspection.pk,
+                "property_name": inspection.property.name,
+                "unit_code": inspection.unit.code if inspection.unit_id else None,
+                "title": inspection.title,
+                "inspection_type": inspection.inspection_type,
+                "scheduled_for": inspection.scheduled_for.isoformat(),
+                "status": inspection.status,
+                "responsible_staff": (
+                    inspection.responsible_staff.profile.name
+                    if hasattr(inspection.responsible_staff, "profile")
+                    else inspection.responsible_staff.get_username()
+                ),
+                "pending_checklist_items": pending_checks,
+                "overdue": scheduled_local < timezone.localtime() and inspection.status != PropertyInspection.STATUS_COMPLETED,
+            }
+        )
+
+    pending_move_in_items = list(
+        MoveInChecklistItem.objects.filter(
+            package__tenancy__unit__property__branch=branch,
+            status=MoveInChecklistItem.STATUS_PENDING,
+        )
+        .select_related("package__tenancy__unit__property")
+        .order_by("package__tenancy__unit__property__name", "package__tenancy__unit__code", "pk")[:100]
+    )
+    current_month = today.replace(day=1)
+    readings = MeterReading.objects.filter(
+        unit__property__branch=branch,
+        period__gte=current_month,
+        period__lte=today,
+    ).count()
+    reading_drafts = MeterReadingDraft.objects.filter(
+        unit__property__branch=branch,
+        period__gte=current_month,
+        period__lte=today,
+    ).count()
+
+    return JsonResponse(
+        {
+            "manager_name": (
+                getattr(getattr(request.user, "profile", None), "name", "")
+                or request.user.get_full_name()
+                or request.user.get_username()
+            ),
+            "branches": branches,
+            "branch_id": branch.pk,
+            "branch_name": branch.name,
+            "as_of": timezone.localtime().isoformat(),
+            "property_options": [
+                {"id": row.pk, "name": row.name}
+                for row in Property.objects.filter(branch=branch).order_by("name", "pk")
+            ],
+            "arrears": arrears_rows,
+            "vacancies": vacancy_rows,
+            "maintenance": maintenance,
+            "caretaker_sla": {
+                "open_inspections": open_inspections,
+                "pending_move_in_checklists": [
+                    {
+                        "id": item.pk,
+                        "property_name": item.package.tenancy.unit.property.name,
+                        "unit_code": item.package.tenancy.unit.code,
+                        "title": item.title,
+                    }
+                    for item in pending_move_in_items
+                ],
+                "published_water_readings_this_month": readings,
+                "draft_water_readings_this_month": reading_drafts,
+            },
+        }
+    )
+
+
+@require_POST
+def manager_distress_escalation(request, invoice_id):
+    body = _json_body(request)
+    if body is None:
+        return _problem(400, "Invalid escalation", "A JSON object is required.", "invalid-escalation")
+    branch, _, error = _manager_portal_scope(request, body)
+    if error:
+        return error
+    escalation_type = body.get("escalation_type")
+    reason = body.get("reason")
+    if escalation_type not in {"auctioneer", "distress"} or not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 1000:
+        return _problem(400, "Invalid escalation", "Choose auctioneer or distress and provide a reason of 1,000 characters or fewer.", "invalid-escalation")
+    with transaction.atomic():
+        invoice = Invoice.objects.select_for_update(of=("self",)).filter(
+            pk=invoice_id,
+            tenancy__unit__property__branch=branch,
+            status=Invoice.STATUS_ISSUED,
+        ).select_related("tenancy__tenant").first()
+        if invoice is None:
+            return _problem(404, "Invoice not found", "The invoice is unavailable or outside your access scope.", "invoice-not-found")
+        arrears = invoice_arrears(invoice, timezone.localdate())
+        if arrears["total_due"] <= 0:
+            return _problem(400, "Invoice not in arrears", "Only an invoice with an outstanding balance can be escalated.", "invoice-not-in-arrears")
+        existing = AuditLog.objects.filter(
+            agency=branch.agency,
+            action="arrears.distress_escalated",
+            entity="Invoice",
+            new_values__branch_id=branch.pk,
+            new_values__invoice_id=invoice.pk,
+        ).first()
+        if existing:
+            return _problem(409, "Already escalated", "This invoice already has a distress escalation tag.", "distress-escalation-exists")
+        values = {
+            "invoice_id": invoice.pk,
+            "invoice_number": invoice.number,
+            "branch_id": branch.pk,
+            "tenancy_id": invoice.tenancy_id,
+            "tenant_id": invoice.tenancy.tenant_id,
+            "escalation_type": escalation_type,
+            "reason": reason.strip(),
+        }
+        record_audit_event(request, "arrears.distress_escalated", "Invoice", new_values=values)
+    return JsonResponse({"distress_escalation": values}, status=201)
+
+
+@require_GET
+def manager_reports(request):
+    branch, branches, error = _manager_portal_scope(request)
+    if error:
+        return error
+    start, end, error = _manager_report_range(request)
+    if error:
+        return error
+
+    cash_payments = Payment.objects.filter(
+        source=Payment.SOURCE_CASH,
+        tenant__branch=branch,
+        received_at__date__range=(start, end),
+    ).exclude(instrument_status__in=(Payment.INSTRUMENT_PENDING, Payment.INSTRUMENT_BOUNCED))
+    cash_by_user_day = [
+        {
+            "day": row["day"].isoformat(),
+            "user_id": row["collected_by_id"],
+            "user_name": _manager_cash_collector_name(row),
+            "amount": str(row["total"] or Decimal("0.00")),
+            "count": row["count"],
+        }
+        for row in cash_payments.annotate(day=TruncDate("received_at")).values(
+            "day",
+            "collected_by_id",
+            "collected_by__profile__name",
+            "collected_by__first_name",
+            "collected_by__last_name",
+            "collected_by__email",
+        ).annotate(total=Sum("amount"), count=Count("pk")).order_by("day", "collected_by_id")
+    ]
+
+    invoices = Invoice.objects.filter(
+        branch=branch,
+        status=Invoice.STATUS_ISSUED,
+        invoice_type=Invoice.TYPE_STANDARD,
+        period_start__range=(start, end),
+    )
+    expected_by_property = {
+        row["property_id"]: row
+        for row in invoices.values(
+            property_id=models.F("tenancy__unit__property_id"),
+            property_name=models.F("tenancy__unit__property__name"),
+        ).annotate(expected=Sum("total"))
+    }
+    allocations = PaymentAllocation.objects.filter(invoice__in=invoices).exclude(
+        payment__instrument_status__in=(
+            Payment.INSTRUMENT_PENDING,
+            Payment.INSTRUMENT_BOUNCED,
+        )
+    )
+    collected_by_property = {}
+    for row in allocations.values(
+        property_id=models.F("invoice__tenancy__unit__property_id"),
+        property_name=models.F("invoice__tenancy__unit__property__name"),
+        user_id=models.F("payment__collected_by_id"),
+        user_name=models.F("payment__collected_by__profile__name"),
+        first_name=models.F("payment__collected_by__first_name"),
+        last_name=models.F("payment__collected_by__last_name"),
+        email=models.F("payment__collected_by__email"),
+    ).annotate(total=Sum("amount"), count=Count("payment_id", distinct=True)).order_by(
+        "property_name", "user_id"
+    ):
+        property_id = row["property_id"]
+        collector = {
+            "user_id": row["user_id"],
+            "user_name": _manager_cash_collector_name(
+                {
+                    "collected_by__profile__name": row["user_name"],
+                    "collected_by__first_name": row["first_name"],
+                    "collected_by__last_name": row["last_name"],
+                    "collected_by__email": row["email"],
+                }
+            ),
+            "amount": str(row["total"] or Decimal("0.00")),
+            "count": row["count"],
+        }
+        collected_by_property.setdefault(property_id, []).append(collector)
+
+    allocations_totals = allocations.aggregate(total=Sum("amount"))
+    collection_rows = []
+    for property_id, row in expected_by_property.items():
+        collectors = collected_by_property.get(property_id, [])
+        collected_amount = sum((Decimal(item["amount"]) for item in collectors), Decimal("0.00"))
+        expected_amount = row["expected"] or Decimal("0.00")
+        collection_rows.append(
+            {
+                "property_id": property_id,
+                "property_name": row["property_name"],
+                "expected": str(expected_amount),
+                "collected": str(collected_amount),
+                "outstanding": str(max(expected_amount - collected_amount, Decimal("0.00"))),
+                "collectors": collectors,
+            }
+        )
+    collection_rows.sort(key=lambda row: row["property_name"].casefold())
+
+    vacancies = [
+        row for row in _manager_vacancy_rows(branch, timezone.localdate())
+        if row["status"] == Unit.STATUS_VACANT
+    ]
+    leads = ViewingLead.objects.filter(
+        branch=branch,
+        created_at__date__range=(start, end),
+    )
+    converted_leads = leads.filter(status=ViewingLead.STATUS_CONVERTED).count()
+    move_ins = MoveInSettlement.objects.filter(
+        unit__property__branch=branch,
+        expected_move_in_date__range=(start, end),
+        status__in=MoveInSettlement.OPEN_STATUSES,
+    ).count()
+    move_outs = MoveOutSettlement.objects.filter(
+        tenancy__unit__property__branch=branch,
+        actual_move_out_date__range=(start, end),
+    ).count()
+    total_cash = cash_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+    total_expected = sum(
+        (row["expected"] or Decimal("0.00") for row in expected_by_property.values()),
+        Decimal("0.00"),
+    )
+    total_collected = allocations_totals["total"] or Decimal("0.00")
+    return JsonResponse(
+        {
+            "manager_name": (
+                getattr(getattr(request.user, "profile", None), "name", "")
+                or request.user.get_full_name()
+                or request.user.get_username()
+            ),
+            "branches": branches,
+            "branch_id": branch.pk,
+            "branch_name": branch.name,
+            "from": start.isoformat(),
+            "to": end.isoformat(),
+            "property_options": [
+                {"id": row.pk, "name": row.name}
+                for row in Property.objects.filter(branch=branch).order_by("name", "pk")
+            ],
+            "daily_cash": {
+                "total": str(total_cash),
+                "entries": cash_by_user_day,
+                "deposit_matching_available": False,
+            },
+            "collections": {
+                "expected": str(total_expected),
+                "collected": str(total_collected),
+                "properties": collection_rows,
+            },
+            "vacancy": {
+                "vacant_unit_count": len(vacancies),
+                "average_days_vacant": round(
+                    sum(item["days_vacant"] for item in vacancies) / len(vacancies), 1
+                ) if vacancies else 0,
+                "units": vacancies,
+            },
+            "leasing": {
+                "leads": leads.count(),
+                "converted_leads": converted_leads,
+                "conversion_percent": round(converted_leads * 100 / leads.count(), 1) if leads.exists() else 0,
+                "move_ins": move_ins,
+                "move_outs": move_outs,
+            },
+        }
     )
 
 
@@ -1137,8 +1868,16 @@ def _landlord_payload(landlord):
 
 
 def _agreement_payload(agreement):
+    today = timezone.localdate()
+    current_version = agreement.term_versions.filter(
+        status="approved",
+        effective_from__lte=today,
+    ).filter(
+        Q(effective_to__isnull=True) | Q(effective_to__gte=today)
+    ).order_by("-effective_from", "-version").first()
     return {
         "id": agreement.pk,
+        "property_id": agreement.property_id,
         "effective_from": agreement.effective_from.isoformat(),
         "effective_to": (
             agreement.effective_to.isoformat() if agreement.effective_to else None
@@ -1153,6 +1892,7 @@ def _agreement_payload(agreement):
         "payout_day": agreement.payout_day,
         "mri_enabled": agreement.mri_enabled,
         "terms": agreement.terms,
+        "current_terms": current_version.terms if current_version else agreement.terms,
     }
 
 
@@ -1178,6 +1918,7 @@ def _property_payload(property_obj):
         "landlord_id": property_obj.landlord_id,
         "name": property_obj.name,
         "property_type": property_obj.property_type,
+        "tax_classification": property_obj.tax_classification,
         "location": property_obj.location,
         "address": property_obj.address or None,
         "currency_code": property_obj.currency_code,
@@ -1359,7 +2100,11 @@ def _landlord_property_detail_payloads(
     summary_by_property = {
         property_id: {
             "invoiced": Decimal("0.00"),
+            "monthly_invoiced": Decimal("0.00"),
+            "monthly_paid": Decimal("0.00"),
             "move_in_invoiced": Decimal("0.00"),
+            "move_in_paid": Decimal("0.00"),
+            "move_out_refunded": Decimal("0.00"),
             "paid": Decimal("0.00"),
             "waived": Decimal("0.00"),
             "balance": Decimal("0.00"),
@@ -1412,6 +2157,10 @@ def _landlord_property_detail_payloads(
             )
             if is_move_in:
                 property_summary["move_in_invoiced"] += invoice.total
+                property_summary["move_in_paid"] += paid
+            elif invoice.invoice_type == Invoice.TYPE_STANDARD:
+                property_summary["monthly_invoiced"] += invoice.total
+                property_summary["monthly_paid"] += paid
             invoice_payment_status = (
                 "fully_paid"
                 if balance == 0
@@ -1442,6 +2191,19 @@ def _landlord_property_detail_payloads(
     ).values("property_id").annotate(total=Sum("amount"))
     for row in expense_totals:
         summary_by_property[row["property_id"]]["expenses"] = row["total"] or Decimal("0.00")
+    move_out_refund_totals = (
+        MoveOutRefundInvoice.objects.filter(
+            settlement__tenancy__unit__property_id__in=property_ids,
+            status=MoveOutRefundInvoice.STATUS_PAID,
+            payout_date__range=(period_start, period_end),
+        )
+        .values("settlement__tenancy__unit__property_id")
+        .annotate(total=Sum("refund_amount"))
+    )
+    for row in move_out_refund_totals:
+        summary_by_property[row["settlement__tenancy__unit__property_id"]][
+            "move_out_refunded"
+        ] = row["total"] or Decimal("0.00")
 
     caretakers_by_property = {}
     caretaker_assignments = (
@@ -1932,6 +2694,10 @@ def _tenant_payload(tenant):
         "email": tenant.email or None,
         "is_blacklisted": tenant.is_blacklisted,
         "blacklist_reason": tenant.blacklist_reason or None,
+        "has_active_tenancy": getattr(tenant, "has_active_tenancy", None),
+        "has_pending_blacklist_review": getattr(
+            tenant, "has_pending_blacklist_review", None
+        ),
         "portal_user_id": tenant.portal_user_id,
         "documents": [
             {
@@ -2448,8 +3214,14 @@ def property_officer_invoice_waiver(request, invoice_id=None):
 def decide_property_officer_invoice_waiver(request, waiver_id):
     if not request.user.is_authenticated:
         return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
-    if not _has_director_access(request.user):
-        return _problem(403, "Permission denied", "Only the Director can decide invoice waivers.", "waiver-access-denied")
+    manager_access = _has_explicit_manager_access(request.user)
+    if not manager_access and not _has_director_access(request.user):
+        return _problem(
+            403,
+            "Permission denied",
+            "Branch Manager or Director access is required to decide invoice waivers.",
+            "waiver-access-denied",
+        )
     body = _json_body(request)
     decision = body.get("decision") if body else None
     reason = body.get("reason", "") if body else ""
@@ -2460,12 +3232,15 @@ def decide_property_officer_invoice_waiver(request, waiver_id):
     if not isinstance(reason, str):
         return _problem(400, "Invalid decision", "reason must be text.", "invalid-decision")
 
-    accessible_director_branches = (
-        Branch.objects.all()
-        if request.user.is_superuser
-        else accessible_branches(request.user, role_names=(SUPER_ADMIN_ROLE,))
+    waiver_branches = (
+        _accessible_manager_branches(request.user)
+        if manager_access
+        else (
+            Branch.objects.all()
+            if request.user.is_superuser
+            else accessible_branches(request.user, role_names=(SUPER_ADMIN_ROLE,))
+        )
     )
-    waiver_branches = accessible_director_branches
     if agency_id is not None:
         try:
             agency_id = int(agency_id)
@@ -2494,13 +3269,51 @@ def decide_property_officer_invoice_waiver(request, waiver_id):
                 models.Q(invoice__isnull=True)
                 | models.Q(invoice__status__in=(Invoice.STATUS_DRAFT, Invoice.STATUS_ISSUED))
             )
-            .select_related("invoice__tenancy", "unit")
+            .select_related(
+                "invoice__tenancy__tenant",
+                "unit",
+                "requested_by",
+            )
             .first()
         )
         if waiver is None:
             return _problem(404, "Waiver not found", "The pending waiver is unavailable.", "waiver-not-found")
-        if decision == InvoiceWaiverRequest.STATUS_REJECTED and not reason.strip():
-            return _problem(400, "Invalid decision", "A rejection reason is required.", "invalid-decision")
+        if waiver.requested_by_id == request.user.pk:
+            return _problem(
+                403,
+                "Permission denied",
+                "The waiver requester cannot review their own waiver.",
+                "invoice-waiver-self-approval-denied",
+            )
+        tenancy = (
+            waiver.invoice.tenancy
+            if waiver.invoice_id
+            else Tenancy.objects.filter(
+                unit_id=waiver.unit_id,
+                status=Tenancy.STATUS_ACTIVE,
+                start_date__lte=waiver.period_start,
+            )
+            .filter(
+                models.Q(end_date__isnull=True)
+                | models.Q(end_date__gte=waiver.period_start)
+            )
+            .select_related("tenant")
+            .order_by("-start_date", "-pk")
+            .first()
+        )
+        self_tenancy_error = _staff_self_tenancy_error(
+            request,
+            tenancy.tenant if tenancy else None,
+        )
+        if self_tenancy_error:
+            return self_tenancy_error
+        if not reason.strip():
+            return _problem(
+                400,
+                "Invalid decision",
+                "A decision reason is required for every waiver decision.",
+                "invalid-decision",
+            )
         if decision == InvoiceWaiverRequest.STATUS_APPROVED:
             migration_invoice = waiver.invoice
             if migration_invoice is None:
@@ -2562,6 +3375,7 @@ def decide_property_officer_invoice_waiver(request, waiver_id):
             "amount": str(waiver.amount),
             "reason": waiver.reason,
             "decision_reason": waiver.decision_reason,
+            "decided_by": request.user.pk,
         },
     )
     return JsonResponse({"waiver": {"id": waiver.pk, "status": waiver.status}})
@@ -2723,6 +3537,41 @@ def _payment_suggestions(payment, accessible_tenants):
     ]
 
 
+def _accessible_payments(user):
+    if _has_manager_access(user):
+        tenants = _accessible_manager_tenants(user)
+        branches = _accessible_manager_branches(user)
+        properties = _accessible_manager_properties(user)
+    else:
+        tenants = _accessible_tenants(user)
+        branches = _accessible_branches(user)
+        properties = _accessible_properties(user)
+    tenant_matches = tenants.filter(
+        Q(phone=OuterRef("account_reference"))
+        | Q(phone=OuterRef("payer_phone"))
+        | Q(national_id_or_passport=OuterRef("account_reference"))
+        | Q(national_id_or_passport=OuterRef("payer_phone"))
+        | Q(company_registration_number=OuterRef("account_reference"))
+        | Q(company_registration_number=OuterRef("payer_phone"))
+        | Q(name__iexact=OuterRef("account_reference"))
+        | Q(name__iexact=OuterRef("payer_phone"))
+        | Q(email__iexact=OuterRef("account_reference"))
+        | Q(email__iexact=OuterRef("payer_phone"))
+    )
+    unit_matches = Unit.objects.filter(
+        property__in=properties,
+        code=OuterRef("account_reference"),
+    )
+    return Payment.objects.filter(
+        Q(tenant__in=tenants)
+        | Q(bank_statement_row__statement__imported_by__profile__branches__in=branches)
+        | (
+            Q(tenant__isnull=True)
+            & (Exists(tenant_matches) | Exists(unit_matches))
+        )
+    ).distinct()
+
+
 def _payment_balance_after(payment):
     return max(
         sum(
@@ -2786,6 +3635,76 @@ def _normalise_statement_header(value):
     return str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
 
 
+def _mt940_statement_rows(content):
+    text = content.decode("utf-8-sig")
+    statement_reference = "MT940"
+    account_reference = ""
+    rows = []
+    current_row = None
+
+    def finish_row():
+        if current_row is not None:
+            rows.append(current_row.copy())
+
+    for source_line in text.splitlines():
+        line = source_line.strip()
+        if line.startswith(":20:"):
+            statement_reference = line[4:].strip() or statement_reference
+        elif line.startswith(":25:"):
+            account_reference = line[4:].strip()
+        elif line.startswith(":61:"):
+            finish_row()
+            match = re.match(
+                r"^:61:(?P<value_date>\d{6})(?:\d{4})?"
+                r"(?P<direction>R?[CD])(?:[A-Z])?"
+                r"(?P<amount>\d+(?:,\d{1,2})?)(?:N[A-Z0-9]{3})?(?P<detail>.*)$",
+                line,
+            )
+            if match is None:
+                current_row = {
+                    "reference": f"{statement_reference}-{len(rows) + 1}",
+                    "account_reference": account_reference,
+                    "payer_phone": "",
+                    "transaction_date": "",
+                    "amount": "",
+                    "_import_error": "Invalid MT940 transaction entry.",
+                }
+                continue
+            transaction_date = datetime.strptime(match.group("value_date"), "%y%m%d").date()
+            direction = match.group("direction")
+            amount = Decimal(match.group("amount").replace(",", "."))
+            if direction.endswith("D") or direction.startswith("R"):
+                amount = -amount
+            detail = match.group("detail").strip()
+            reference = detail.rsplit("//", 1)[-1].strip() if "//" in detail else ""
+            if not reference:
+                reference = f"{statement_reference}-{len(rows) + 1}"
+            current_row = {
+                "reference": reference[:100],
+                "account_reference": account_reference,
+                "payer_phone": "",
+                "transaction_date": transaction_date.isoformat(),
+                "amount": str(amount),
+            }
+            if direction.endswith("D") or direction.startswith("R"):
+                current_row["_import_error"] = (
+                    "Only incoming, non-reversed credit transactions can be imported as tenant receipts."
+                )
+        elif line.startswith(":86:") and current_row is not None:
+            narrative = line[4:].strip()
+            phone_match = re.search(r"(?<!\d)(?:254[17]\d{8}|0[17]\d{8})(?!\d)", narrative)
+            if phone_match:
+                phone = phone_match.group(0)
+                current_row["payer_phone"] = (
+                    f"254{phone[1:]}" if phone.startswith("0") else phone
+                )
+            current_row["account_reference"] = narrative[:100]
+    finish_row()
+    if not rows:
+        raise ValueError("No MT940 transaction entries were found.")
+    return "mt940", rows, ["reference", "amount", "transaction_date"]
+
+
 def _statement_rows(upload):
     suffix = upload.name.rsplit(".", 1)[-1].lower() if "." in upload.name else ""
     if suffix == "csv":
@@ -2813,6 +3732,8 @@ def _statement_rows(upload):
             }
             for row in values[1:]
         ], headers
+    if suffix in {"mt940", "sta", "940", "txt"}:
+        return _mt940_statement_rows(upload.read())
     raise ValueError("Only CSV and XLSX bank statements are supported.")
 
 
@@ -2882,20 +3803,20 @@ def import_bank_statement(request):
             reference = str(_statement_value(raw_row, "reference", "transaction_reference")).strip()
             account_reference = str(_statement_value(raw_row, "account_reference", "account", "bill_ref_number")).strip()
             payer_phone = str(_statement_value(raw_row, "payer_phone", "phone", "msisdn")).strip()
-            error_message = ""
+            error_message = str(raw_row.get("_import_error") or "")
             amount = None
             transaction_date = None
             try:
                 amount = Decimal(str(_statement_value(raw_row, "amount", "transaction_amount")))
-                if amount <= 0:
+                if amount <= 0 and not error_message:
                     raise ValueError("amount must be greater than zero.")
                 transaction_date = _statement_date(_statement_value(raw_row, "transaction_date", "date"))
-                if not reference:
+                if not reference and not error_message:
                     raise ValueError("reference is required.")
-                if Payment.objects.filter(reference=reference).exists():
+                if not error_message and Payment.objects.filter(reference=reference).exists():
                     raise ValueError("reference already exists.")
             except (InvalidOperation, TypeError, ValueError) as exc:
-                error_message = str(exc)
+                error_message = error_message or str(exc)
             suggestions = []
             if not error_message:
                 suggestion_query = models.Q()
@@ -3043,8 +3964,12 @@ def list_unmatched_payments(request):
     error = _property_access_error(request)
     if error:
         return error
-    tenants = _accessible_tenants(request.user)
-    payments = Payment.objects.filter(
+    tenants = (
+        _accessible_manager_tenants(request.user)
+        if _has_manager_access(request.user)
+        else _accessible_tenants(request.user)
+    )
+    payments = _accessible_payments(request.user).filter(
         status__in={Payment.STATUS_UNMATCHED, Payment.STATUS_PARTIALLY_ALLOCATED},
     ).order_by("received_at", "id")
     return JsonResponse(
@@ -3058,6 +3983,72 @@ def list_unmatched_payments(request):
             ]
         }
     )
+
+
+def _payment_allocation_access_error(request):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if _has_manager_access(request.user):
+        return None
+    if _has_role(request.user, "Accountant") and requires_finance_mfa(request.user):
+        return None
+    return _problem(
+        403,
+        "Permission denied",
+        "A manager or finance-authorized Accountant is required to allocate payments.",
+        "payment-allocation-denied",
+    )
+
+
+@require_GET
+def list_payment_allocation_candidates(request):
+    error = _payment_allocation_access_error(request)
+    if error:
+        return error
+
+    properties = (
+        _accessible_manager_properties(request.user)
+        if _has_manager_access(request.user)
+        else _accessible_properties(request.user)
+    )
+    invoices = Invoice.objects.filter(
+        status=Invoice.STATUS_ISSUED,
+        tenancy__unit__property__in=properties,
+    ).select_related("tenancy__tenant", "tenancy__unit__property").annotate(
+        allocated=Coalesce(
+            Sum("payment_allocations__amount"),
+            Value(Decimal("0.00")),
+            output_field=DecimalField(max_digits=12, decimal_places=2),
+        )
+    )
+
+    payment_id = request.GET.get("payment_id")
+    if payment_id:
+        try:
+            payment_id = int(payment_id)
+        except ValueError:
+            return _problem(400, "Invalid payment", "payment_id must be an integer.", "invalid-payment")
+        payment = _accessible_payments(request.user).filter(pk=payment_id).first()
+        if payment is None:
+            return _problem(404, "Payment not found", "The payment is unavailable.", "payment-not-found")
+        if payment.tenant_id:
+            invoices = invoices.filter(tenancy__tenant_id=payment.tenant_id)
+
+    candidates = []
+    for invoice in invoices.filter(total__gt=F("allocated")).order_by("due_date", "id")[:200]:
+        candidates.append(
+            {
+                "id": invoice.pk,
+                "number": invoice.number,
+                "tenant": invoice.tenancy.tenant.name,
+                "property": invoice.tenancy.unit.property.name,
+                "period_start": invoice.period_start.isoformat(),
+                "period_end": invoice.period_end.isoformat(),
+                "total": str(invoice.total),
+                "outstanding": str(invoice.total - invoice.allocated),
+            }
+        )
+    return JsonResponse({"invoices": candidates})
 
 
 @require_POST
@@ -3167,8 +4158,11 @@ def create_payment(request):
                 payment.allocated_amount = allocated
                 payment.credit_amount = credit
                 payment.save(update_fields=["allocated_amount", "credit_amount"])
+            post_tenant_payment_accounting(payment)
     except IntegrityError:
         return _problem(409, "Duplicate payment", "The payment reference already exists.", "duplicate-payment")
+    except ValidationError as exc:
+        return _problem(409, "Payment accounting unavailable", str(exc), "payment-accounting-failed")
     record_audit_event(
         request,
         "payment.recorded",
@@ -3295,8 +4289,11 @@ def create_offline_payment(request):
                     remaining_amount=remaining,
                 )
             _ensure_payment_receipt(payment)
+            post_tenant_payment_accounting(payment)
     except IntegrityError:
         return _problem(409, "Duplicate payment", "The payment reference already exists.", "duplicate-payment")
+    except ValidationError as exc:
+        return _problem(409, "Payment accounting unavailable", str(exc), "payment-accounting-failed")
     record_audit_event(
         request,
         "offline_payment.recorded",
@@ -3338,12 +4335,27 @@ def update_cheque_status(request, payment_id):
     status = body.get("status") if body else None
     if status not in {Payment.INSTRUMENT_CLEARED, Payment.INSTRUMENT_BOUNCED}:
         return _problem(400, "Invalid cheque status", "Status must be cleared or bounced.", "invalid-cheque-status")
-    invoice_ids = list(
-        PaymentAllocation.objects.filter(payment=payment).values_list("invoice_id", flat=True)
-    )
-    payment.instrument_status = status
-    payment.clearing_date = timezone.localdate()
-    payment.save(update_fields=["instrument_status", "clearing_date"])
+    try:
+        with transaction.atomic():
+            payment = Payment.objects.select_for_update(of=("self",)).get(pk=payment.pk)
+            if payment.instrument_status == status:
+                return JsonResponse({"payment": _payment_payload(payment), "tenant_activation": []})
+            if payment.instrument_status != Payment.INSTRUMENT_PENDING:
+                return _problem(
+                    409,
+                    "Cheque status locked",
+                    "Only a pending cheque can be cleared or bounced.",
+                    "cheque-status-locked",
+                )
+            invoice_ids = list(
+                PaymentAllocation.objects.filter(payment=payment).values_list("invoice_id", flat=True)
+            )
+            payment.instrument_status = status
+            payment.clearing_date = timezone.localdate()
+            payment.save(update_fields=["instrument_status", "clearing_date"])
+            post_tenant_payment_accounting(payment)
+    except ValidationError as exc:
+        return _problem(409, "Payment accounting unavailable", str(exc), "payment-accounting-failed")
     record_audit_event(
         request,
         "cheque.status_updated",
@@ -3705,8 +4717,28 @@ def _move_out_notice_payload(notice):
     }
 
 
+def _move_out_refund_invoice_payload(invoice):
+    if invoice is None:
+        return None
+    return {
+        "id": invoice.pk,
+        "number": invoice.number,
+        "revision": invoice.revision,
+        "refund_amount": str(invoice.refund_amount),
+        "status": invoice.status,
+        "issued_at": invoice.issued_at.isoformat(),
+        "payout_reference": invoice.payout_reference or None,
+        "payout_date": invoice.payout_date.isoformat() if invoice.payout_date else None,
+    }
+
+
 def _move_out_settlement_payload(settlement):
     tenancy = settlement.tenancy
+    refund_invoice = (
+        settlement.refund_invoices.exclude(status=MoveOutRefundInvoice.STATUS_VOID)
+        .order_by("-revision", "-id")
+        .first()
+    )
     return {
         "id": settlement.pk,
         "tenancy_id": tenancy.pk,
@@ -3731,6 +4763,7 @@ def _move_out_settlement_payload(settlement):
         "damages_amount": str(settlement.damages_amount),
         "deduction_from_deposit": str(settlement.deduction_from_deposit),
         "refund_amount": str(settlement.refund_amount),
+        "move_out_invoice": _move_out_refund_invoice_payload(refund_invoice),
         "shortfall_amount": str(settlement.shortfall_amount),
         "status": settlement.status,
         "prepared_by": settlement.prepared_by_id,
@@ -4264,6 +5297,22 @@ def _move_out_settlement_pdf(settlement):
 
 def _require_move_out_recalculation(settlement, request, reason):
     old_values = _move_out_settlement_payload(settlement)
+    issued_invoice = settlement.refund_invoices.filter(
+        status=MoveOutRefundInvoice.STATUS_ISSUED,
+    ).order_by("-revision", "-id").first()
+    if issued_invoice:
+        issued_invoice.status = MoveOutRefundInvoice.STATUS_VOID
+        issued_invoice.save(update_fields=["status"])
+        record_audit_event(
+            request,
+            "move_out_refund_invoice.voided",
+            "MoveOutRefundInvoice",
+            old_values=_move_out_refund_invoice_payload(issued_invoice),
+            new_values={
+                **_move_out_refund_invoice_payload(issued_invoice),
+                "status": MoveOutRefundInvoice.STATUS_VOID,
+            },
+        )
     settlement.status = MoveOutSettlement.STATUS_RECALCULATION_REQUIRED
     settlement.reviewed_by = None
     settlement.reviewed_at = None
@@ -5183,11 +6232,11 @@ def decide_move_out_settlement(request, settlement_id):
     error = _move_out_staff_error(request)
     if error:
         return error
-    if not _has_role(request.user, BRANCH_MANAGER_ROLE):
+    if not _has_explicit_manager_access(request.user):
         return _problem(
             403,
             "Permission denied",
-            "Only a Branch Manager can approve a move-out settlement.",
+            "Only a Branch Manager or Super Admin can approve a move-out settlement.",
             "move-out-approver-required",
         )
     body = _json_body(request)
@@ -5195,8 +6244,8 @@ def decide_move_out_settlement(request, settlement_id):
     if action not in {"approve", "reject"}:
         return _problem(400, "Invalid decision", "action must be approve or reject.", "invalid-move-out-decision")
     review_note = str(body.get("review_note") or "").strip()
-    if action == "reject" and not review_note:
-        return _problem(400, "Invalid decision", "A review_note is required when rejecting a settlement.", "invalid-move-out-decision")
+    if not review_note:
+        return _problem(400, "Invalid decision", "A review_note is required for every settlement decision.", "invalid-move-out-decision")
     with transaction.atomic():
         settlement = (
             MoveOutSettlement.objects.select_for_update()
@@ -5217,8 +6266,8 @@ def decide_move_out_settlement(request, settlement_id):
         )
         if self_tenancy_error:
             return self_tenancy_error
-        if action == "approve" and settlement.prepared_by_id == request.user.pk:
-            return _problem(403, "Permission denied", "The settlement preparer cannot approve their own settlement.", "move-out-self-approval-denied")
+        if settlement.prepared_by_id == request.user.pk:
+            return _problem(403, "Permission denied", "The settlement preparer cannot review their own settlement.", "move-out-self-approval-denied")
         if action == "approve" and _move_out_settlement_balances_changed(settlement):
             _require_move_out_recalculation(
                 settlement,
@@ -5254,11 +6303,60 @@ def decide_move_out_settlement(request, settlement_id):
             ])
         except ValidationError as exc:
             return _problem(400, "Invalid decision", str(exc.message_dict), "invalid-move-out-decision")
+        if action == "approve" and settlement.refund_amount > 0:
+            previous_invoice = settlement.refund_invoices.order_by(
+                "-revision",
+                "-id",
+            ).first()
+            revision = previous_invoice.revision + 1 if previous_invoice else 1
+            branch_id = settlement.tenancy.unit.property.branch_id
+            invoice = MoveOutRefundInvoice.objects.create(
+                settlement=settlement,
+                number=(
+                    f"MO-{branch_id}-{settlement.reviewed_at.year}-"
+                    f"{settlement.pk:06d}-R{revision}"
+                ),
+                revision=revision,
+                refund_amount=settlement.refund_amount,
+                status=MoveOutRefundInvoice.STATUS_ISSUED,
+                issued_at=settlement.reviewed_at,
+                issued_by=request.user,
+            )
+            record_audit_event(
+                request,
+                "move_out_refund_invoice.issued",
+                "MoveOutRefundInvoice",
+                new_values=_move_out_refund_invoice_payload(invoice),
+            )
+            DepositRefundPayable.objects.update_or_create(
+                settlement=settlement,
+                defaults={
+                    "landlord": settlement.tenancy.unit.property.landlord,
+                    "tenant": settlement.tenancy.tenant,
+                    "amount": settlement.refund_amount,
+                    "status": "open",
+                    "journal_entry": None,
+                    "paid_at": None,
+                    "payout_reference": "",
+                },
+            )
+        if action == "approve" and settlement.shortfall_amount > 0:
+            TenantExitReceivable.objects.get_or_create(
+                settlement=settlement,
+                defaults={
+                    "tenant": settlement.tenancy.tenant,
+                    "amount": settlement.shortfall_amount,
+                    "amount_collected": Decimal("0.00"),
+                },
+            )
         record_audit_event(
             request,
             f"move_out_settlement.{settlement.status}",
             "MoveOutSettlement",
-            new_values=_move_out_settlement_payload(settlement),
+            new_values={
+                **_move_out_settlement_payload(settlement),
+                "decision_reason": review_note,
+            },
         )
         try:
             context = _move_out_settlement_context(settlement)
@@ -5373,6 +6471,24 @@ def record_move_out_payout(request, settlement_id):
                 .filter(tenancy=locked.tenancy)
                 .first()
             )
+            refund_invoice = None
+            if locked.refund_amount > 0:
+                refund_invoice = (
+                    MoveOutRefundInvoice.objects.select_for_update()
+                    .filter(
+                        settlement=locked,
+                        status=MoveOutRefundInvoice.STATUS_ISSUED,
+                    )
+                    .order_by("-revision", "-id")
+                    .first()
+                )
+                if refund_invoice is None:
+                    return _problem(
+                        409,
+                        "Refund invoice unavailable",
+                        "Approve a move-out refund invoice before recording its payout.",
+                        "move-out-refund-invoice-missing",
+                    )
             current_balance = account.balance if account else Decimal("0.00")
             if current_balance != locked.deposit_balance:
                 return _problem(
@@ -5380,6 +6496,27 @@ def record_move_out_payout(request, settlement_id):
                     "Deposit balance changed",
                     "The deposit ledger changed after approval. Reject and recalculate this settlement before recording payout.",
                     "move-out-deposit-balance-changed",
+                )
+            if locked.refund_amount > 0 and DepositEntry.objects.filter(reference=reference).exists():
+                return _problem(
+                    409,
+                    "Duplicate payout reference",
+                    "This payout reference has already been recorded.",
+                    "duplicate-move-out-payout",
+                )
+            try:
+                record_move_out_payout_accounting(
+                    settlement=locked,
+                    paid_by=request.user,
+                    payout_reference=reference,
+                    payout_date=payout_date,
+                )
+            except ValidationError as exc:
+                return _problem(
+                    409,
+                    "Move-out accounting unavailable",
+                    str(exc),
+                    "move-out-accounting-failed",
                 )
             if account and locked.deduction_from_deposit:
                 account.balance -= locked.deduction_from_deposit
@@ -5415,6 +6552,19 @@ def record_move_out_payout(request, settlement_id):
                 "payout_recorded_by",
                 "updated_at",
             ])
+            if refund_invoice:
+                refund_invoice.status = MoveOutRefundInvoice.STATUS_PAID
+                refund_invoice.payout_reference = reference
+                refund_invoice.payout_date = payout_date
+                refund_invoice.paid_by = request.user
+                refund_invoice.save(
+                    update_fields=[
+                        "status",
+                        "payout_reference",
+                        "payout_date",
+                        "paid_by",
+                    ]
+                )
             unit = locked.tenancy.unit
             if unit.status == Unit.STATUS_DEPOSIT_PENDING:
                 unit.transition_to(
@@ -5457,7 +6607,13 @@ def record_move_out_payout(request, settlement_id):
                     "move-out-notification-unavailable",
                 )
     except IntegrityError:
-        return _problem(409, "Duplicate payout reference", "The payout reference has already been recorded.", "duplicate-move-out-payout")
+        logger.exception("Could not record move-out payout for settlement %s.", settlement_id)
+        return _problem(
+            409,
+            "Payout conflict",
+            "The payout conflicts with an existing financial record and was not recorded.",
+            "move-out-payout-conflict",
+        )
     except ValidationError as exc:
         return _problem(400, "Invalid payout", str(exc.message_dict), "invalid-move-out-payout")
     return JsonResponse({"settlement": _move_out_settlement_payload(locked)})
@@ -5465,10 +6621,10 @@ def record_move_out_payout(request, settlement_id):
 
 @require_POST
 def allocate_payment(request, payment_id):
-    error = _waiver_manager_error(request)
+    error = _payment_allocation_access_error(request)
     if error:
         return error
-    payment = Payment.objects.filter(pk=payment_id).first()
+    payment = _accessible_payments(request.user).filter(pk=payment_id).first()
     if payment is None:
         return _problem(404, "Payment not found", "The payment is unavailable.", "payment-not-found")
     body = _json_body(request)
@@ -5479,6 +6635,11 @@ def allocate_payment(request, payment_id):
         amount = Decimal(str(body.get("amount", payment.amount - payment.allocated_amount)))
     except (TypeError, ValueError, InvalidOperation):
         return _problem(400, "Invalid allocation", "invoice_id and amount must be valid.", "invalid-allocation")
+    accessible_properties = (
+        _accessible_manager_properties(request.user)
+        if _has_manager_access(request.user)
+        else _accessible_properties(request.user)
+    )
     with transaction.atomic():
         payment = Payment.objects.select_for_update().get(pk=payment_id)
         invoice = (
@@ -5486,7 +6647,7 @@ def allocate_payment(request, payment_id):
             .filter(
                 pk=invoice_id,
                 status=Invoice.STATUS_ISSUED,
-                tenancy__unit__property__in=_accessible_manager_properties(request.user),
+                tenancy__unit__property__in=accessible_properties,
             )
             .select_related("tenancy__tenant")
             .first()
@@ -5532,6 +6693,16 @@ def allocate_payment(request, payment_id):
         elif payment.tenant_id:
             TenantCredit.objects.filter(payment=payment).update(remaining_amount=Decimal("0.00"))
         _ensure_payment_receipt(payment)
+        try:
+            post_tenant_payment_accounting(payment)
+        except ValidationError as exc:
+            transaction.set_rollback(True)
+            return _problem(
+                409,
+                "Payment accounting unavailable",
+                str(exc),
+                "payment-accounting-failed",
+            )
     record_audit_event(
         request,
         "payment.manually_allocated",
@@ -6878,7 +8049,10 @@ def resend_staff_activation(request, membership_id):
         )
     except AgencyMembership.DoesNotExist:
         return _problem(404, "Staff not found", "This staff record is unavailable.", "staff-not-found")
-    director_membership, error = _director_staff_scope(request, staff_membership.agency_id)
+    director_membership, error = _director_staff_scope(
+        request,
+        staff_membership.agency_id,
+    )
     if error:
         return error
     if staff_membership.agency_id != director_membership.agency_id:
@@ -8181,7 +9355,7 @@ def tenant_portal_onboarding(request):
                 "deposit_amount": float(settlement.deposit_amount),
                 "rent_amount": float(settlement.rent_amount),
                 "first_month_rent_amount": float(
-                    _move_in_first_month_amount(
+                    first_month_rent_amount(
                         settlement.rent_amount,
                         settlement.expected_move_in_date,
                     )
@@ -8333,7 +9507,10 @@ def get_landlord(request, landlord_id):
             "The landlord is unavailable or outside your access scope.",
             "landlord-not-found",
         )
-    return JsonResponse({"landlord": _landlord_payload(landlord)})
+    payload = _landlord_payload(landlord)
+    if _has_role(request.user, "Property Officer / Agent"):
+        payload.pop("kra_pin", None)
+    return JsonResponse({"landlord": payload})
 
 
 @require_POST
@@ -8437,6 +9614,24 @@ def create_landlord(request):
 
 def _landlord_portal_account_payload(landlord, *, pending_activation=False):
     user = landlord.portal_user
+    payout_details = landlord.payout_details if isinstance(landlord.payout_details, dict) else {}
+    payout_destination = None
+    if payout_details:
+        payout_destination = {
+            "method": payout_details.get("method"),
+            "bank_name": payout_details.get("bank_name"),
+            "account_name": payout_details.get("account_name"),
+            "account_number_last4": (
+                payout_details.get("account_number", "")[-4:]
+                if payout_details.get("account_number")
+                else None
+            ),
+            "phone_last4": (
+                payout_details.get("phone", "")[-4:]
+                if payout_details.get("phone")
+                else None
+            ),
+        }
     pending_activation = pending_activation or (
         user is None
         and LandlordActivationChallenge.objects.filter(
@@ -8450,6 +9645,12 @@ def _landlord_portal_account_payload(landlord, *, pending_activation=False):
         "name": landlord.name,
         "email": landlord.email,
         "phone": landlord.phone,
+        "kra_pin": landlord.kra_pin or None,
+        "kra_pin_on_file": bool(landlord.kra_pin),
+        "payout_destination_on_file": bool(landlord.payout_details),
+        "payout_destination_verified": payout_details.get("verified") is True,
+        "payout_method": payout_details.get("method"),
+        "payout_destination": payout_destination,
         "branch": {
             "id": landlord.branch_id,
             "name": landlord.branch.name,
@@ -8465,6 +9666,43 @@ def _landlord_portal_account_payload(landlord, *, pending_activation=False):
             else "pending_activation"
         ),
     }
+
+
+def _validated_landlord_payout_details(value):
+    if not isinstance(value, dict):
+        raise ValueError("Provide a verified Bank EFT or M-Pesa B2C destination.")
+    method = value.get("method")
+    if not isinstance(method, str) or method not in {"bank_eft", "mpesa_b2c"}:
+        raise ValueError("Choose Bank EFT or M-Pesa B2C as the payout method.")
+    if value.get("verified") is not True:
+        raise ValueError("Confirm that the payout destination has been verified with the landlord.")
+
+    if method == "bank_eft":
+        fields = ("bank_name", "account_name", "account_number")
+        if any(
+            not isinstance(value.get(field), str) or not value[field].strip()
+            for field in fields
+        ):
+            raise ValueError("Bank EFT requires a bank name, account name, and account number.")
+        if any(len(value[field].strip()) > limit for field, limit in (
+            ("bank_name", 120),
+            ("account_name", 120),
+            ("account_number", 64),
+        )):
+            raise ValueError("Bank EFT details exceed the allowed field lengths.")
+        return {
+            "method": method,
+            "bank_name": value["bank_name"].strip(),
+            "account_name": value["account_name"].strip(),
+            "account_number": value["account_number"].strip(),
+            "verified": True,
+        }
+
+    try:
+        phone = _normalize_ke_phone(value.get("phone"))
+    except ValueError as error:
+        raise ValueError("Enter a valid Kenyan mobile number for M-Pesa B2C.") from error
+    return {"method": method, "phone": phone, "verified": True}
 
 
 @require_GET
@@ -8556,7 +9794,7 @@ def property_officer_account_search(request):
     )
 
 
-@require_http_methods(["GET", "POST"])
+@require_http_methods(["GET", "POST", "PATCH"])
 def property_officer_landlords(request):
     if request.method == "GET":
         try:
@@ -8581,8 +9819,27 @@ def property_officer_landlords(request):
             .select_related("branch", "landlord")
             .order_by("branch__name", "name", "id")
         )
+        agreement_effective_from = next_month_start()
+        commission_policy = (
+            TaxConfiguration.objects.filter(
+                agency=membership.agency,
+                status=TaxConfiguration.STATUS_APPROVED,
+                effective_from__lte=agreement_effective_from,
+            )
+            .filter(
+                Q(effective_to__isnull=True)
+                | Q(effective_to__gte=agreement_effective_from)
+            )
+            .order_by("-effective_from", "-version")
+            .first()
+        )
         return JsonResponse({
             "agency": {"id": membership.agency_id, "name": membership.agency.name},
+            "default_commission_rate": (
+                str(commission_policy.default_commission_rate)
+                if commission_policy
+                else None
+            ),
             "branches": list(
                 membership.branches.order_by("name").values("id", "name", "town")
             ),
@@ -8599,6 +9856,79 @@ def property_officer_landlords(request):
                 for item in properties
             ],
         })
+
+    if request.method == "PATCH":
+        if not request.user.is_authenticated:
+            return _problem(401, "Authentication required", "Sign in as a Property Officer first.", "authentication-required")
+        body = _json_body(request)
+        if body is None or not {"landlord_id", "kra_pin"} <= set(body) or set(body) - {
+            "landlord_id",
+            "kra_pin",
+            "payout_details",
+        }:
+            return _problem(400, "Invalid landlord details", "Provide landlord_id, kra_pin, and optional payout_details.", "invalid-landlord-tax-details")
+        try:
+            landlord_id = int(body["landlord_id"])
+        except (TypeError, ValueError):
+            return _problem(400, "Invalid landlord", "landlord_id must be an integer.", "invalid-landlord")
+        if not isinstance(body["kra_pin"], str) or len(body["kra_pin"].strip()) > 20:
+            return _problem(400, "Invalid KRA PIN", "kra_pin must be text of no more than 20 characters.", "invalid-kra-pin")
+        profile = getattr(request.user, "profile", None)
+        if profile is None:
+            return _problem(403, "Permission denied", "A Property Officer profile is required.", "property-officer-required")
+        landlord = Landlord.objects.filter(
+            pk=landlord_id,
+            branch__in=profile.accessible_branches(
+                role_names=("Property Officer / Agent",)
+            ),
+        ).select_related("branch").first()
+        if landlord is None:
+            return _problem(404, "Landlord not found", "This landlord is outside your branch scope.", "landlord-not-found")
+        membership, error = _property_officer_membership(
+            request.user,
+            branch_id=landlord.branch_id,
+        )
+        if error:
+            return error
+        old_pin = landlord.kra_pin
+        old_payout_details = landlord.payout_details
+        landlord.kra_pin = body["kra_pin"].strip().upper()
+        if "payout_details" in body:
+            try:
+                landlord.payout_details = _validated_landlord_payout_details(
+                    body["payout_details"]
+                )
+            except ValueError as validation_error:
+                return _problem(
+                    400,
+                    "Invalid payout destination",
+                    str(validation_error),
+                    "invalid-landlord-payout-details",
+                )
+            landlord.payout_details.update(
+                verified_by=request.user.pk,
+                verified_at=timezone.now().isoformat(),
+            )
+        try:
+            landlord.full_clean()
+            landlord.save(update_fields=["kra_pin", "payout_details", "updated_at"])
+        except ValidationError as validation_error:
+            return _problem(400, "Invalid KRA PIN", "; ".join(validation_error.messages), "invalid-kra-pin")
+        record_audit_event(
+            request,
+            "landlord.tax_details_updated",
+            "Landlord",
+            old_values={
+                "kra_pin_present": bool(old_pin),
+                "payout_details": _redacted_payout_details(old_payout_details),
+            },
+            new_values={
+                "kra_pin_present": bool(landlord.kra_pin),
+                "payout_details": _redacted_payout_details(landlord.payout_details),
+            },
+            agency=membership.agency,
+        )
+        return JsonResponse({"landlord": _landlord_portal_account_payload(landlord)})
 
     if not request.user.is_authenticated:
         return _problem(401, "Authentication required", "Sign in as a Property Officer first.", "authentication-required")
@@ -8620,6 +9950,8 @@ def property_officer_landlords(request):
         return _problem(400, "Invalid account", "existing_user_id must be an integer.", "invalid-account")
 
     landlord_id = body.get("landlord_id")
+    landlord_kra_pin = ""
+    landlord_payout_details = {}
     if landlord_id is not None:
         try:
             landlord_id = int(landlord_id)
@@ -8680,6 +10012,26 @@ def property_officer_landlords(request):
             phone = _normalize_ke_phone(phone)
         except (ValidationError, ValueError) as validation_error:
             return _problem(400, "Invalid landlord", str(validation_error), "invalid-landlord")
+        raw_kra_pin = body.get("kra_pin")
+        if not isinstance(raw_kra_pin, str) or not raw_kra_pin.strip() or len(raw_kra_pin.strip()) > 20:
+            return _problem(
+                400,
+                "KRA PIN required",
+                "Provide the landlord's KRA PIN (no more than 20 characters).",
+                "landlord-kra-pin-required",
+            )
+        try:
+            landlord_payout_details = _validated_landlord_payout_details(
+                body.get("payout_details")
+            )
+        except ValueError as validation_error:
+            return _problem(
+                400,
+                "Payout destination required",
+                str(validation_error),
+                "invalid-landlord-payout-details",
+            )
+        landlord_kra_pin = raw_kra_pin.strip().upper()
 
     raw_property_id = body.get("property_id")
     if raw_property_id in (None, ""):
@@ -8789,9 +10141,14 @@ def property_officer_landlords(request):
                         branch_id=branch_id,
                         name=name,
                         id_or_registration_number=body["id_or_registration_number"].strip(),
-                        kra_pin=(body.get("kra_pin") or "").strip(),
+                        kra_pin=landlord_kra_pin,
                         phone=phone,
                         email=email,
+                        payout_details={
+                            **landlord_payout_details,
+                            "verified_by": request.user.pk,
+                            "verified_at": timezone.now().isoformat(),
+                        },
                     )
                     landlord.full_clean()
                     landlord.save()
@@ -8806,7 +10163,20 @@ def property_officer_landlords(request):
                         return _problem(409, "Landlord record differs", "The identity already exists in this branch; match its name, phone, and email to invite it.", "landlord-record-conflict")
                     if not landlord.email:
                         landlord.email = email
-                        landlord.save(update_fields=["email", "updated_at"])
+                    landlord.kra_pin = landlord_kra_pin
+                    landlord.payout_details = {
+                        **landlord_payout_details,
+                        "verified_by": request.user.pk,
+                        "verified_at": timezone.now().isoformat(),
+                    }
+                    landlord.save(
+                        update_fields=[
+                            "email",
+                            "kra_pin",
+                            "payout_details",
+                            "updated_at",
+                        ]
+                    )
             else:
                 if landlord.portal_user_id:
                     return _problem(409, "Account exists", "A portal account is already linked to this landlord.", "landlord-account-exists")
@@ -9394,9 +10764,71 @@ def create_management_agreement(request, landlord_id):
     terms = body.get("terms") or {}
     if not isinstance(terms, dict):
         return _problem(400, "Invalid request", "terms must be an object.", "invalid-request")
+    raw_property_id = body.get("property_id")
+    property_obj = None
+    if raw_property_id not in (None, ""):
+        try:
+            if isinstance(raw_property_id, bool):
+                raise ValueError
+            property_id = int(raw_property_id)
+        except (TypeError, ValueError):
+            return _problem(400, "Invalid property", "property_id must be an integer.", "invalid-property")
+        property_obj = _accessible_properties(request.user).filter(
+            pk=property_id,
+            landlord=landlord,
+        ).first()
+        if property_obj is None:
+            return _problem(
+                400,
+                "Invalid property",
+                "The property must belong to this landlord and be within your access scope.",
+                "invalid-property",
+            )
+        classification = terms.get("property_classification", property_obj.tax_classification)
+        mri_mode = terms.get("mri_mode")
+        if not isinstance(classification, str) or classification not in {
+            "residential",
+            "commercial",
+        }:
+            return _problem(
+                400,
+                "Invalid property classification",
+                "Choose residential or commercial before creating a property agreement.",
+                "invalid-property-classification",
+            )
+        if not isinstance(mri_mode, str) or mri_mode not in {
+            "agency_withholds",
+            "landlord_self_files",
+            "exempt_commercial",
+        }:
+            return _problem(
+                400,
+                "Invalid MRI treatment",
+                "Choose an MRI treatment for the property agreement.",
+                "invalid-mri-mode",
+            )
+        if (
+            classification == "commercial"
+            and mri_mode != "exempt_commercial"
+        ) or (
+            classification == "residential"
+            and mri_mode == "exempt_commercial"
+        ):
+            return _problem(
+                400,
+                "Invalid MRI treatment",
+                "MRI treatment must match the residential or commercial classification.",
+                "invalid-mri-mode",
+            )
+        terms = {
+            **terms,
+            "property_classification": classification,
+            "mri_mode": mri_mode,
+        }
 
     agreement = ManagementAgreement(
         landlord=landlord,
+        property=property_obj,
         effective_from=effective_from,
         effective_to=effective_to,
         commission_model=commission_model.strip(),
@@ -9428,6 +10860,558 @@ def create_management_agreement(request, landlord_id):
         new_values=_agreement_audit_values(agreement),
     )
     return JsonResponse({"agreement": _agreement_payload(agreement)}, status=201)
+
+
+def _agreement_term_version_payload(version, user_id=None):
+    return {
+        "id": version.pk,
+        "agreement_id": version.management_agreement_id,
+        "landlord_id": version.management_agreement.landlord_id,
+        "landlord_name": version.management_agreement.landlord.name,
+        "property_id": version.management_agreement.property_id,
+        "effective_from": version.effective_from.isoformat(),
+        "effective_to": (
+            version.effective_to.isoformat() if version.effective_to else None
+        ),
+        "version": version.version,
+        "terms": version.terms,
+        "status": version.status,
+        "requested_by": (
+            version.requested_by.get_full_name()
+            or version.requested_by.get_username()
+        ),
+        "approved_by": (
+            version.approved_by.get_full_name()
+            or version.approved_by.get_username()
+            if version.approved_by_id
+            else None
+        ),
+        "rejected_by": (
+            version.rejected_by.get_full_name()
+            or version.rejected_by.get_username()
+            if version.rejected_by_id
+            else None
+        ),
+        "rejection_reason": version.rejection_reason,
+        "created_at": version.created_at.isoformat(),
+        "can_review": (
+            version.status == "pending"
+            and version.requested_by_id != user_id
+            and version.management_agreement.landlord.portal_user_id != user_id
+        ),
+    }
+
+
+@require_POST
+def propose_management_agreement_terms(request, landlord_id, agreement_id):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_landlord_management_access(request.user):
+        return _problem(403, "Permission denied", "You cannot propose agreement terms.", "agreement-terms-proposal-denied")
+    body = _json_body(request)
+    if body is None or set(body) != {"effective_from", "terms"}:
+        return _problem(
+            400,
+            "Invalid agreement proposal",
+            "Provide only effective_from and a terms object.",
+            "invalid-agreement-terms",
+        )
+    landlord = _accessible_landlords(request.user).filter(pk=landlord_id).first()
+    if landlord is None:
+        return _problem(404, "Landlord not found", "The landlord is unavailable.", "landlord-not-found")
+    agreement = ManagementAgreement.objects.filter(
+        pk=agreement_id,
+        landlord=landlord,
+    ).select_related("landlord__branch").first()
+    if agreement is None:
+        return _problem(404, "Agreement not found", "The management agreement is unavailable.", "agreement-not-found")
+    try:
+        effective_from = date.fromisoformat(body["effective_from"])
+        version = propose_agreement_terms_service(
+            agreement=agreement,
+            effective_from=effective_from,
+            terms=body["terms"],
+            requested_by=request.user,
+        )
+    except (TypeError, ValueError, ValidationError) as error:
+        detail = error.message_dict if isinstance(error, ValidationError) and hasattr(error, "message_dict") else str(error)
+        return _problem(400, "Invalid agreement proposal", detail, "invalid-agreement-terms")
+    record_audit_event(
+        request,
+        "management_agreement.terms_proposed",
+        "AgreementTermVersion",
+        new_values=_agreement_term_version_payload(version, request.user.pk),
+        agency=landlord.branch.agency,
+    )
+    return JsonResponse({"version": _agreement_term_version_payload(version)}, status=201)
+
+
+@require_GET
+def manager_approval_queue(request):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_explicit_manager_access(request.user):
+        return _problem(403, "Permission denied", "Manager access is required.", "manager-approval-access-denied")
+
+    branches = _accessible_manager_branches(request.user)
+    branch_id, branch_error = _manager_optional_branch_id(request)
+    if branch_error:
+        return branch_error
+    if branch_id is not None:
+        branches = branches.filter(pk=branch_id)
+    remittances = (
+        LandlordRemittance.objects.filter(
+            landlord__branch__in=branches,
+            status=LandlordRemittance.STATUS_AWAITING_APPROVAL,
+        )
+        .select_related("landlord__branch", "landlord__portal_user", "prepared_by")
+        .order_by("created_at", "pk")
+    )
+    move_out_settlements = (
+        MoveOutSettlement.objects.filter(
+            tenancy__unit__property__branch__in=branches,
+            status=MoveOutSettlement.STATUS_AWAITING_APPROVAL,
+        )
+        .select_related(
+            "tenancy__tenant",
+            "tenancy__unit__property__branch",
+            "prepared_by",
+            "exit_inspection",
+        )
+        .order_by("created_at", "pk")
+    )
+    waiver_requests = (
+        InvoiceWaiverRequest.objects.filter(
+            unit__property__branch__in=branches,
+            status=InvoiceWaiverRequest.STATUS_PENDING,
+        )
+        .select_related(
+            "invoice__tenancy__tenant",
+            "unit__property__branch",
+            "requested_by",
+        )
+        .order_by("created_at", "pk")
+    )
+
+    remittance_rows = []
+    for remittance in remittances:
+        remittance_rows.append({
+            **_landlord_remittance_payload(remittance),
+            "prepared_by_name": (
+                remittance.prepared_by.get_full_name()
+                or remittance.prepared_by.get_username()
+                if remittance.prepared_by_id
+                else "Automated system"
+            ),
+            "can_review": (
+                remittance.prepared_by_id != request.user.pk
+                and remittance.landlord.portal_user_id != request.user.pk
+            ),
+        })
+
+    settlement_rows = []
+    for settlement in move_out_settlements:
+        inspection = settlement.exit_inspection
+        inspection_photos = (
+            inspection.photos if isinstance(inspection.photos, list) else []
+        )
+        settlement_rows.append({
+            **_move_out_settlement_payload(settlement),
+            "branch_id": settlement.tenancy.unit.property.branch_id,
+            "branch_name": settlement.tenancy.unit.property.branch.name,
+            "prepared_by_name": (
+                settlement.prepared_by.get_full_name()
+                or settlement.prepared_by.get_username()
+            ),
+            "can_review": (
+                settlement.prepared_by_id != request.user.pk
+                and settlement.tenancy.tenant.portal_user_id != request.user.pk
+            ),
+            "exit_inspection": {
+                "id": inspection.pk,
+                "title": inspection.title,
+                "findings": inspection.findings,
+                "recommendations": inspection.recommendations,
+                "checklist": inspection.checklist,
+                "photos": [
+                    {
+                        "index": index,
+                        "caption": (
+                            photo.get("caption", "")
+                            if isinstance(photo, dict)
+                            else ""
+                        ),
+                        "content_type": (
+                            photo.get("content_type")
+                            if isinstance(photo, dict)
+                            else None
+                        ),
+                    }
+                    for index, photo in enumerate(inspection_photos)
+                    if isinstance(photo, dict)
+                ],
+            },
+        })
+
+    waiver_rows = []
+    for waiver in waiver_requests:
+        tenancy = (
+            waiver.invoice.tenancy
+            if waiver.invoice_id
+            else Tenancy.objects.filter(
+                unit_id=waiver.unit_id,
+                status=Tenancy.STATUS_ACTIVE,
+                start_date__lte=waiver.period_start,
+            )
+            .filter(
+                models.Q(end_date__isnull=True)
+                | models.Q(end_date__gte=waiver.period_start)
+            )
+            .select_related("tenant")
+            .order_by("-start_date", "-pk")
+            .first()
+        )
+        waiver_rows.append({
+            "id": waiver.pk,
+            "invoice_id": waiver.invoice_id,
+            "invoice_number": waiver.invoice.number if waiver.invoice_id else None,
+            "property_id": waiver.unit.property_id,
+            "property_name": waiver.unit.property.name,
+            "branch_id": waiver.unit.property.branch_id,
+            "branch_name": waiver.unit.property.branch.name,
+            "unit_id": waiver.unit_id,
+            "unit_code": waiver.unit.code,
+            "tenant_name": tenancy.tenant.name if tenancy else None,
+            "period_start": waiver.period_start.isoformat(),
+            "amount": str(waiver.amount),
+            "reason": waiver.reason,
+            "status": waiver.status,
+            "requested_by": waiver.requested_by_id,
+            "requested_by_name": (
+                waiver.requested_by.get_full_name()
+                or waiver.requested_by.get_username()
+            ),
+            "created_at": waiver.created_at.isoformat(),
+            "can_review": (
+                waiver.requested_by_id != request.user.pk
+                and (tenancy is None or tenancy.tenant.portal_user_id != request.user.pk)
+            ),
+        })
+
+    blacklist_reviews = (
+        TenantBlacklistReview.objects.filter(
+            tenant__branch__in=branches,
+            status=TenantBlacklistReview.STATUS_PENDING,
+        )
+        .select_related("tenant__branch", "tenant__portal_user", "requested_by")
+        .prefetch_related("tenant__documents")
+        .order_by("created_at", "pk")
+    )
+    blacklist_rows = [
+        {
+            "id": review.pk,
+            "tenant_id": review.tenant_id,
+            "tenant_name": review.tenant.name,
+            "branch_id": review.tenant.branch_id,
+            "branch_name": review.tenant.branch.name,
+            "reason": review.reason,
+            "evidence_summary": review.evidence_summary,
+            "documents": [
+                {
+                    "id": document.pk,
+                    "name": document.name,
+                    "document_type": document.document_type,
+                }
+                for document in review.tenant.documents.all()
+            ],
+            "requested_by_name": (
+                review.requested_by.get_full_name()
+                or review.requested_by.get_username()
+            ),
+            "created_at": review.created_at.isoformat(),
+            "can_review": (
+                review.requested_by_id != request.user.pk
+                and review.tenant.portal_user_id != request.user.pk
+            ),
+        }
+        for review in blacklist_reviews
+    ]
+
+    return JsonResponse({
+        "remittance_runs": remittance_rows,
+        "move_out_refunds": settlement_rows,
+        "waivers": waiver_rows,
+        "blacklist_reviews": blacklist_rows,
+    })
+
+
+@require_POST
+def decide_tenant_blacklist_review(request, review_id):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_explicit_manager_access(request.user):
+        return _problem(403, "Permission denied", "Manager access is required.", "tenant-blacklist-review-denied")
+    body = _json_body(request)
+    if body is None or set(body) != {"decision", "reason"}:
+        return _problem(400, "Invalid decision", "Provide a decision and a reason.", "invalid-blacklist-decision")
+    decision = body.get("decision")
+    reason = body.get("reason")
+    if decision not in {
+        TenantBlacklistReview.STATUS_APPROVED,
+        TenantBlacklistReview.STATUS_REJECTED,
+    } or not isinstance(reason, str) or not reason.strip():
+        return _problem(
+            400,
+            "Invalid decision",
+            "Choose approved or rejected and provide a decision reason.",
+            "invalid-blacklist-decision",
+        )
+
+    with transaction.atomic():
+        review = (
+            TenantBlacklistReview.objects.select_for_update(of=("self",))
+            .filter(
+                pk=review_id,
+                tenant__branch__in=_accessible_manager_branches(request.user),
+                status=TenantBlacklistReview.STATUS_PENDING,
+            )
+            .select_related("tenant__branch", "tenant__portal_user", "requested_by")
+            .first()
+        )
+        if review is None:
+            return _problem(404, "Review not found", "The pending blacklist review is unavailable.", "blacklist-review-not-found")
+        if review.requested_by_id == request.user.pk:
+            return _problem(
+                403,
+                "Permission denied",
+                "The requester cannot review their own blacklist request.",
+                "blacklist-review-self-approval-denied",
+            )
+        self_tenancy_error = _staff_self_tenancy_error(request, review.tenant)
+        if self_tenancy_error:
+            return self_tenancy_error
+        tenant = Tenant.objects.select_for_update().get(pk=review.tenant_id)
+        tenant_old_values = {
+            "id": tenant.pk,
+            "is_blacklisted": tenant.is_blacklisted,
+            "blacklist_reason": tenant.blacklist_reason or None,
+        }
+        if decision == TenantBlacklistReview.STATUS_APPROVED:
+            if tenant.is_blacklisted:
+                return _problem(409, "Review unavailable", "The tenant is already blacklisted.", "blacklist-review-conflict")
+            if tenant.tenancies.filter(status=Tenancy.STATUS_ACTIVE).exists():
+                return _problem(
+                    409,
+                    "Review unavailable",
+                    "Only former tenants without an active tenancy may be blacklisted.",
+                    "active-tenant-blacklist-denied",
+                )
+            tenant.is_blacklisted = True
+            tenant.blacklist_reason = review.reason
+            tenant.full_clean()
+            tenant.save(update_fields=["is_blacklisted", "blacklist_reason", "updated_at"])
+        review.status = decision
+        review.reviewed_by = request.user
+        review.reviewed_at = timezone.now()
+        review.decision_reason = reason.strip()
+        review.full_clean()
+        review.save(update_fields=[
+            "status",
+            "reviewed_by",
+            "reviewed_at",
+            "decision_reason",
+            "updated_at",
+        ])
+        if decision == TenantBlacklistReview.STATUS_APPROVED:
+            record_audit_event(
+                request,
+                "tenant.blacklisted",
+                "Tenant",
+                old_values=tenant_old_values,
+                new_values={
+                    "id": tenant.pk,
+                    "is_blacklisted": True,
+                    "blacklist_reason": tenant.blacklist_reason,
+                },
+                agency=tenant.branch.agency,
+            )
+        record_audit_event(
+            request,
+            f"tenant_blacklist_review.{decision}",
+            "TenantBlacklistReview",
+            old_values={
+                "id": review.pk,
+                "status": TenantBlacklistReview.STATUS_PENDING,
+                **tenant_old_values,
+            },
+            new_values={
+                "id": review.pk,
+                "tenant_id": tenant.pk,
+                "requested_by": review.requested_by_id,
+                "reviewed_by": request.user.pk,
+                "decision_reason": review.decision_reason,
+                "status": review.status,
+            },
+            agency=tenant.branch.agency,
+        )
+    return JsonResponse({
+        "review": {
+            "id": review.pk,
+            "tenant_id": tenant.pk,
+            "status": review.status,
+        }
+    })
+
+
+@require_GET
+def manager_approval_inspection_photo(request, inspection_id, photo_index):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_explicit_manager_access(request.user):
+        return _problem(403, "Permission denied", "Manager access is required.", "manager-approval-access-denied")
+    inspection = PropertyInspection.objects.filter(
+        pk=inspection_id,
+        property__branch__in=_accessible_manager_branches(request.user),
+        status=PropertyInspection.STATUS_COMPLETED,
+    ).first()
+    if (
+        inspection is None
+        or not isinstance(inspection.photos, list)
+        or photo_index >= len(inspection.photos)
+    ):
+        return _problem(404, "Photo not found", "The inspection photo is unavailable.", "inspection-photo-not-found")
+    photo = inspection.photos[photo_index]
+    storage_key = photo.get("storage_key") if isinstance(photo, dict) else None
+    if not isinstance(storage_key, str):
+        return _problem(404, "Photo not found", "The inspection photo is unavailable.", "inspection-photo-not-found")
+    key_parts = storage_key.split("/")
+    if (
+        len(key_parts) < 3
+        or key_parts[:2] != ["inspections", str(inspection.property_id)]
+        or any(part in {"", ".", ".."} for part in key_parts[2:])
+        or "\\" in storage_key
+    ):
+        return _problem(404, "Photo not found", "The inspection photo is unavailable.", "inspection-photo-not-found")
+    content_type = photo.get("content_type") or mimetypes.guess_type(storage_key)[0]
+    if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+        return _problem(404, "Photo not found", "The inspection photo is unavailable.", "inspection-photo-not-found")
+    try:
+        content = read_private_object(storage_key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+            return _problem(404, "Photo not found", "The inspection photo is unavailable.", "inspection-photo-not-found")
+        logger.exception("Could not retrieve manager approval inspection photo.")
+        return _problem(503, "Photo storage unavailable", "The inspection photo could not be loaded. Please try again later.", "inspection-photo-storage-unavailable")
+    except (BotoCoreError, ImproperlyConfigured, OSError):
+        logger.exception("Could not retrieve manager approval inspection photo.")
+        return _problem(503, "Photo storage unavailable", "The inspection photo could not be loaded. Please try again later.", "inspection-photo-storage-unavailable")
+    record_audit_event(
+        request,
+        "manager_approval.inspection_photo_viewed",
+        "PropertyInspection",
+        new_values={"inspection_id": inspection.pk, "photo_index": photo_index},
+    )
+    response = HttpResponse(content, content_type=content_type)
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@require_GET
+def manager_agreement_term_approvals(request):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_explicit_manager_access(request.user):
+        return _problem(403, "Permission denied", "Manager access is required.", "agreement-terms-approval-denied")
+    branches = _accessible_manager_branches(request.user)
+    agency_id = request.GET.get("agency_id")
+    if agency_id:
+        try:
+            agency_id = int(agency_id)
+        except (TypeError, ValueError):
+            return _problem(400, "Invalid agency", "A valid agency_id is required.", "invalid-agency")
+        branches = branches.filter(agency_id=agency_id)
+        if not branches.exists():
+            return _problem(403, "Permission denied", "You cannot access this agency.", "agency-access-denied")
+    versions = (
+        AgreementTermVersion.objects.filter(
+            status="pending",
+            management_agreement__landlord__branch__in=branches,
+        )
+        .select_related("management_agreement__landlord", "requested_by", "approved_by", "rejected_by")
+        .order_by("created_at", "pk")
+    )
+    return JsonResponse({
+        "versions": [
+            _agreement_term_version_payload(version, request.user.pk)
+            for version in versions[:100]
+        ]
+    })
+
+
+@require_POST
+def decide_management_agreement_terms(request, version_id):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_explicit_manager_access(request.user):
+        return _problem(403, "Permission denied", "Manager access is required.", "agreement-terms-approval-denied")
+    body = _json_body(request)
+    if body is None or set(body) - {"action", "reason"}:
+        return _problem(400, "Invalid decision", "Provide an action and a reason.", "invalid-agreement-terms-decision")
+    reason = body.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return _problem(
+            400,
+            "Invalid decision",
+            "A reason is required for every agreement term decision.",
+            "invalid-agreement-terms-decision",
+        )
+    version = (
+        AgreementTermVersion.objects.filter(
+            pk=version_id,
+            management_agreement__landlord__branch__in=_accessible_manager_branches(request.user),
+        )
+        .select_related("management_agreement__landlord__branch__agency", "requested_by")
+        .first()
+    )
+    if version is None:
+        return _problem(404, "Agreement version not found", "The pending version is unavailable.", "agreement-version-not-found")
+    try:
+        if body.get("action") == "approve":
+            reviewed = approve_agreement_terms_service(
+                version=version,
+                approved_by=request.user,
+            )
+        elif body.get("action") == "reject":
+            reviewed = reject_agreement_terms_service(
+                version=version,
+                rejected_by=request.user,
+                reason=reason,
+            )
+        else:
+            return _problem(400, "Invalid decision", "action must be approve or reject.", "invalid-agreement-terms-decision")
+    except ValidationError as error:
+        detail = error.message_dict if hasattr(error, "message_dict") else str(error)
+        message = str(error).lower()
+        status = 403 if (
+            "cannot approve their own" in message
+            or "cannot reject their own" in message
+            or "cannot approve agreement terms affecting their own property" in message
+            or "cannot reject agreement terms affecting their own property" in message
+        ) else 409
+        return _problem(status, "Agreement decision failed", detail, "invalid-agreement-terms-decision")
+    record_audit_event(
+        request,
+        f"management_agreement.terms_{reviewed.status}",
+        "AgreementTermVersion",
+        old_values={"status": version.status},
+        new_values={
+            **_agreement_term_version_payload(reviewed, request.user.pk),
+            "decision_reason": reason.strip(),
+        },
+        agency=version.management_agreement.landlord.branch.agency,
+    )
+    return JsonResponse({"version": _agreement_term_version_payload(reviewed, request.user.pk)})
 
 
 def _property_access_error(request):
@@ -10944,14 +12928,19 @@ def landlord_move_in_settlements(request):
             {"name": charge["name"], "amount": str(charge["amount"])}
             for charge in recurring_charges
         ]
-        first_month_rent = _move_in_first_month_amount(
+        first_month_rent = first_month_rent_amount(
             amounts["rent_amount"],
             expected_move_in_date,
+        )
+        fixed_utilities = amounts["garbage_amount"] + sum(
+            (charge["amount"] for charge in recurring_charges),
+            Decimal("0.00"),
         )
         total_required = (
             first_month_rent
             + amounts["deposit_amount"]
             + amounts["water_deposit_amount"]
+            + fixed_utilities
         ).quantize(Decimal("0.01"))
         try:
             with transaction.atomic():
@@ -11112,6 +13101,7 @@ def landlord_move_in_settlements(request):
                 status=MoveInPayment.STATUS_SUCCESS,
                 processed_at=timezone.now(),
             )
+            post_move_in_payment(payment)
             settlement.save(
                 update_fields=[
                     "total_paid",
@@ -11124,6 +13114,8 @@ def landlord_move_in_settlements(request):
             )
     except IntegrityError:
         return _problem(409, "Payment conflict", "The settlement changed while recording this payment.", "payment-conflict")
+    except ValidationError as exc:
+        return _problem(400, "Move-in accounting error", str(exc), "move-in-accounting-error")
     updated = MoveInSettlement.objects.select_related("unit").prefetch_related("payments").get(pk=settlement.pk)
     record_audit_event(
         request,
@@ -11967,16 +13959,6 @@ def _send_move_in_activation(
     )
 
 
-def _move_in_first_month_amount(monthly_amount, move_in_date):
-    month_days = calendar.monthrange(move_in_date.year, move_in_date.month)[1]
-    billable_days = month_days - move_in_date.day + 1
-    return (
-        Decimal(str(monthly_amount))
-        / Decimal(month_days)
-        * Decimal(billable_days)
-    ).quantize(Decimal("0.01"))
-
-
 def _move_in_onboarding_quote(unit, expected_move_in_date):
     rent_charge = _current_rent(unit, expected_move_in_date)
     if rent_charge is not None:
@@ -12059,7 +14041,7 @@ def _move_in_onboarding_quote(unit, expected_move_in_date):
     line_items = [
         {
             "name": "First month rent",
-            "amount": _move_in_first_month_amount(rent_amount, expected_move_in_date),
+            "amount": first_month_rent_amount(rent_amount, expected_move_in_date),
             "category": "rent",
         },
         {"name": "Security deposit", "amount": security_deposit, "category": "deposit"},
@@ -12070,6 +14052,19 @@ def _move_in_onboarding_quote(unit, expected_move_in_date):
                 "category": "utility_deposit",
             }
             for deposit in utility_deposits
+        ],
+        *(
+            [{"name": "Garbage", "amount": garbage_amount, "category": "fixed_utility"}]
+            if garbage_amount > 0
+            else []
+        ),
+        *[
+            {
+                "name": charge["name"],
+                "amount": charge["amount"],
+                "category": "fixed_utility",
+            }
+            for charge in monthly_charges_by_name.values()
         ],
     ]
     total_required = sum(
@@ -12721,8 +14716,11 @@ def property_officer_tenant_onboarding(request):
                     ),
                     processed_at=timezone.now(),
                 )
+                post_move_in_payment(confirmation_payment)
         except IntegrityError:
             return _problem(409, "Onboarding already started", "The unit or tenant already has an open move-in record.", "onboarding-already-started")
+        except ValidationError as exc:
+            return _problem(400, "Move-in accounting error", str(exc), "move-in-accounting-error")
 
         record_audit_event(
             request,
@@ -13006,6 +15004,7 @@ def receive_move_in_mpesa_callback(request):
             payment.save(
                 update_fields=["status", "mpesa_reference", "result_description", "processed_at"]
             )
+            post_move_in_payment(payment)
     except (IntegrityError, ValidationError):
         logger.exception("Could not apply a move-in M-Pesa callback.")
         return JsonResponse({"matched": True, "applied": False, "reason": "processing_error"}, status=500)
@@ -13050,10 +15049,12 @@ def _landlord_statement_tax_config(agreement):
     return {"name": name.strip(), "rate": rate, "basis": basis}
 
 
-def _build_landlord_statement(landlord, period_start, period_end, property_id=None):
+def _build_landlord_statement(landlord, period_start, period_end, property_id=None, branch_id=None):
     property_query = Property.objects.filter(landlord=landlord)
     if property_id is not None:
         property_query = property_query.filter(pk=property_id)
+    if branch_id is not None:
+        property_query = property_query.filter(branch_id=branch_id)
     properties = list(property_query.order_by("name", "id"))
     property_ids = [item.pk for item in properties]
     zero = Decimal("0.00")
@@ -13325,6 +15326,77 @@ def _build_landlord_statement(landlord, period_start, period_end, property_id=No
     return statement, commission_status, tax_status
 
 
+def _build_landlord_annual_mri(landlord, year, properties):
+    property_names = {item.pk: item.name for item in properties}
+    property_ids = set(property_names)
+    latest_remittances = {}
+    remittances = LandlordRemittance.objects.filter(
+        landlord=landlord,
+        period_start__gte=date(year, 1, 1),
+        period_end__lte=date(year, 12, 31),
+        status__in=(
+            LandlordRemittance.STATUS_APPROVED,
+            LandlordRemittance.STATUS_PAID,
+            LandlordRemittance.STATUS_NO_PAYOUT,
+        ),
+    ).order_by("-period_end", "-period_start", "-revision", "-id")
+    for remittance in remittances:
+        latest_remittances.setdefault(
+            (remittance.period_start, remittance.period_end),
+            remittance,
+        )
+
+    rows = []
+    for remittance in latest_remittances.values():
+        snapshot = remittance.statement_snapshot or {}
+        property_lines = snapshot.get("properties", [])
+        if not isinstance(property_lines, list):
+            continue
+        for line in property_lines:
+            if not isinstance(line, dict) or line.get("property_id") is None:
+                continue
+            property_id = int(line["property_id"])
+            if property_id not in property_ids:
+                continue
+            filing_mode = line.get("mri_mode") or snapshot.get("mri_filing_mode") or ""
+            property_classification = line.get("property_classification") or "unclassified"
+            if (
+                property_classification == Property.TAX_CLASSIFICATION_COMMERCIAL
+                or filing_mode == "exempt_commercial"
+            ):
+                continue
+            rows.append(
+                {
+                    "period_start": remittance.period_start.isoformat(),
+                    "period_end": remittance.period_end.isoformat(),
+                    "revision": remittance.revision,
+                    "status": remittance.status,
+                    "property_id": property_id,
+                    "property": line.get("property_name") or property_names[property_id],
+                    "gross_rent_collected": str(
+                        Decimal(str(line.get("base_rent_collected") or "0"))
+                    ),
+                    "mri_assessed": str(Decimal(str(line.get("mri_due") or "0"))),
+                    "mri_withheld": str(Decimal(str(line.get("mri_withheld") or "0"))),
+                    "filing_mode": filing_mode,
+                    "property_classification": property_classification,
+                }
+            )
+    rows.sort(key=lambda row: (row["period_start"], row["property"], row["property_id"]))
+    summary = {
+        "gross_rent_collected": str(
+            sum((Decimal(row["gross_rent_collected"]) for row in rows), Decimal("0.00"))
+        ),
+        "mri_assessed": str(
+            sum((Decimal(row["mri_assessed"]) for row in rows), Decimal("0.00"))
+        ),
+        "mri_withheld": str(
+            sum((Decimal(row["mri_withheld"]) for row in rows), Decimal("0.00"))
+        ),
+    }
+    return rows, summary
+
+
 @require_GET
 def landlord_statement(request):
     error = _landlord_portal_error(request)
@@ -13372,22 +15444,154 @@ def landlord_statement(request):
         except (TypeError, ValueError):
             return _problem(400, "Invalid property", "property_id must be a positive integer.", "invalid-property")
 
+    branch_id = None
+    raw_branch_id = request.GET.get("branch_id")
+    if raw_branch_id:
+        try:
+            branch_id = int(raw_branch_id)
+            if branch_id <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return _problem(400, "Invalid branch", "branch_id must be a positive integer.", "invalid-branch")
+
     landlord = Landlord.objects.filter(portal_user=request.user).first()
     if landlord is None:
         return _problem(404, "Landlord record not found", "No landlord record is linked to this account.", "landlord-not-found")
-    if property_id is not None and not Property.objects.filter(
-        pk=property_id, landlord=landlord
-    ).exists():
+    portfolio_properties = list(
+        Property.objects.filter(landlord=landlord)
+        .select_related("branch")
+        .order_by("name", "id")
+    )
+    portfolio_property_ids = {item.pk for item in portfolio_properties}
+    portfolio_branch_ids = {item.branch_id for item in portfolio_properties}
+    if branch_id is not None and branch_id not in portfolio_branch_ids:
+        return _problem(404, "Branch not found", "The branch has no properties linked to this landlord account.", "branch-not-found")
+    if property_id is not None and property_id not in portfolio_property_ids:
         return _problem(404, "Property not found", "The property is not linked to this landlord account.", "property-not-found")
+    if property_id is not None and branch_id is not None:
+        selected_property = next(item for item in portfolio_properties if item.pk == property_id)
+        if selected_property.branch_id != branch_id:
+            return _problem(404, "Property not found", "The property is not in the selected branch.", "property-not-found")
+
+    selected_properties = [
+        item
+        for item in portfolio_properties
+        if (branch_id is None or item.branch_id == branch_id)
+        and (property_id is None or item.pk == property_id)
+    ]
+    branch_options = {
+        item.branch_id: {"id": item.branch_id, "name": item.branch.name}
+        for item in portfolio_properties
+    }
+
+    if report_type == "annual_mri":
+        mri_rows, mri_summary = _build_landlord_annual_mri(
+            landlord,
+            year,
+            selected_properties,
+        )
+        record_audit_event(
+            request,
+            "landlord_statement.exported" if output_format == "csv" else "landlord_statement.viewed",
+            "LandlordStatement",
+            new_values={
+                "landlord_id": landlord.pk,
+                "report": report_type,
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
+                "property_id": property_id,
+                "branch_id": branch_id,
+            },
+        )
+        if output_format == "csv":
+            response = HttpResponse(content_type="text/csv; charset=utf-8")
+            response["Content-Disposition"] = (
+                f'attachment; filename="landlord-mri-summary-{year}.csv"'
+            )
+            writer = csv.writer(response)
+            writer.writerow(
+                [
+                    "Landlord",
+                    "Landlord KRA PIN",
+                    "Tax year",
+                    "Branch",
+                    "Property",
+                    "Property classification",
+                    "Annual base rent collected (KES)",
+                    "Annual MRI assessed (KES)",
+                    "Annual MRI withheld by agency (KES)",
+                    "Filing modes",
+                    "Approved remittance periods",
+                ]
+            )
+            branch_names_by_property = {
+                item.pk: item.branch.name for item in selected_properties
+            }
+            annual_rows = {}
+            for row in mri_rows:
+                aggregate = annual_rows.setdefault(
+                    row["property_id"],
+                    {
+                        "branch": branch_names_by_property.get(row["property_id"], ""),
+                        "property": row["property"],
+                        "property_classification": row["property_classification"],
+                        "gross_rent_collected": Decimal("0.00"),
+                        "mri_assessed": Decimal("0.00"),
+                        "mri_withheld": Decimal("0.00"),
+                        "filing_modes": set(),
+                        "periods": set(),
+                    },
+                )
+                aggregate["gross_rent_collected"] += Decimal(row["gross_rent_collected"])
+                aggregate["mri_assessed"] += Decimal(row["mri_assessed"])
+                aggregate["mri_withheld"] += Decimal(row["mri_withheld"])
+                if row["filing_mode"]:
+                    aggregate["filing_modes"].add(row["filing_mode"])
+                aggregate["periods"].add((row["period_start"], row["period_end"]))
+            for aggregate in sorted(
+                annual_rows.values(),
+                key=lambda row: row["property"].casefold(),
+            ):
+                writer.writerow(
+                    [
+                        landlord.name,
+                        landlord.kra_pin,
+                        year,
+                        aggregate["branch"],
+                        aggregate["property"],
+                        aggregate["property_classification"],
+                        aggregate["gross_rent_collected"],
+                        aggregate["mri_assessed"],
+                        aggregate["mri_withheld"],
+                        "; ".join(sorted(aggregate["filing_modes"])),
+                        len(aggregate["periods"]),
+                    ]
+                )
+            return response
+        return JsonResponse(
+            {
+                "report": "annual_mri",
+                "landlord": {
+                    "id": landlord.pk,
+                    "name": landlord.name,
+                    "kra_pin": landlord.kra_pin,
+                },
+                "year": year,
+                "branch_id": branch_id,
+                "property_id": property_id,
+                "summary": mri_summary,
+                "rows": mri_rows,
+            }
+        )
 
     statement, commission_status, tax_status = _build_landlord_statement(
-        landlord, period_start, period_end, property_id=property_id
+        landlord,
+        period_start,
+        period_end,
+        property_id=property_id,
+        branch_id=branch_id,
     )
-    portfolio_properties = list(
-        Property.objects.filter(landlord=landlord).order_by("name", "id")
-    )
-    property_ids = [property_obj.pk for property_obj in portfolio_properties]
-    deposit_property_ids = [property_id] if property_id is not None else property_ids
+    deposit_property_ids = [item.pk for item in selected_properties]
     deposit_accounts = list(
         DepositAccount.objects.filter(
             tenancy__unit__property_id__in=deposit_property_ids
@@ -13464,9 +15668,15 @@ def landlord_statement(request):
         {
             "report": report_type,
             "property_id": property_id,
+            "branch_id": branch_id,
+            "branch_options": sorted(
+                branch_options.values(),
+                key=lambda option: (option["name"].casefold(), option["id"]),
+            ),
             "property_options": [
-                {"id": item.pk, "name": item.name}
+                {"id": item.pk, "name": item.name, "branch_id": item.branch_id}
                 for item in portfolio_properties
+                if branch_id is None or item.branch_id == branch_id
             ],
             "trust_deposits": trust_deposits,
             "trust_deposits_total": str(trust_deposits_total),
@@ -13486,32 +15696,94 @@ def landlord_statement(request):
             "period_start": period_start.isoformat(),
             "period_end": period_end.isoformat(),
             "property_id": property_id,
+            "branch_id": branch_id,
             "commission_status": commission_status,
             "tax_status": tax_status,
         },
     )
     if output_format == "csv":
         response = HttpResponse(content_type="text/csv; charset=utf-8")
-        report_name = (
-            f"landlord-mri-summary-{year}.csv"
-            if year is not None
-            else f"landlord-statement-{period_start.isoformat()}-{period_end.isoformat()}.csv"
-        )
+        report_name = f"landlord-statement-{period_start.isoformat()}-{period_end.isoformat()}.csv"
         response["Content-Disposition"] = f'attachment; filename="{report_name}"'
         writer = csv.writer(response)
-        writer.writerow(["record_type", "property_id", "property", "metric", "amount", "status"])
-        if year is not None:
-            writer.writerow(["annual_mri", "", landlord.name, "year", year, ""])
-        for metric, amount in statement["summary"].items():
+        writer.writerow(
+            [
+                "Record type",
+                "Landlord",
+                "Landlord KRA PIN",
+                "Period start",
+                "Period end",
+                "Branch",
+                "Property ID",
+                "Property",
+                "Unit",
+                "Tenant / payee",
+                "Item",
+                "Reference",
+                "Status",
+                "Amount (KES)",
+                "Details",
+            ]
+        )
+        branch_filter_name = next(
+            (item["name"] for item in statement["branch_options"] if item["id"] == branch_id),
+            "All landlord branches",
+        )
+        property_filter_name = next(
+            (item["name"] for item in statement["property_options"] if item["id"] == property_id),
+            "All landlord properties",
+        )
+        branch_names_by_property = {
+            item.pk: item.branch.name for item in portfolio_properties
+        }
+
+        def write_record(
+            record_type,
+            *,
+            record_period_start=statement["period_start"],
+            record_period_end=statement["period_end"],
+            branch=branch_filter_name,
+            record_property_id="",
+            property_name="",
+            unit="",
+            counterparty="",
+            item="",
+            reference="",
+            status="",
+            amount="",
+            details="",
+        ):
             writer.writerow(
                 [
-                    "summary",
-                    "",
-                    "",
-                    metric,
-                    amount if amount is not None else "",
-                    tax_status if metric == "tax" else commission_status if metric == "commission" else "",
+                    record_type,
+                    landlord.name,
+                    landlord.kra_pin,
+                    record_period_start,
+                    record_period_end,
+                    branch,
+                    record_property_id,
+                    property_name,
+                    unit,
+                    counterparty,
+                    item,
+                    reference,
+                    status,
+                    amount,
+                    details,
                 ]
+            )
+
+        write_record(
+            "report_metadata",
+            item="Landlord statement",
+            details=f"Branch filter: {branch_filter_name}; Property filter: {property_filter_name}",
+        )
+        for metric, amount in statement["summary"].items():
+            write_record(
+                "statement_summary",
+                item=metric,
+                status=tax_status if metric == "tax" else commission_status if metric == "commission" else "",
+                amount=amount if amount is not None else "",
             )
         for row in statement["properties"]:
             for metric in (
@@ -13521,58 +15793,156 @@ def landlord_statement(request):
                 "expenses",
                 "maintenance_costs",
             ):
-                writer.writerow(["property", row["property_id"], row["property"], metric, row[metric], ""])
+                write_record(
+                    "property_summary",
+                    branch=branch_names_by_property.get(row["property_id"], ""),
+                    record_property_id=row["property_id"],
+                    property_name=row["property"],
+                    item=metric,
+                    amount=row[metric],
+                )
         for allocation in statement["maintenance_cost_allocations"]:
-            writer.writerow(
-                [
-                    "maintenance_cost_allocation",
-                    allocation["property_id"],
-                    allocation["property"],
-                    f'{allocation["ticket_title"]} · {allocation["vendor"]}',
-                    allocation["amount"],
-                    allocation["allocated_at"],
-                ]
+            write_record(
+                "maintenance_allocation",
+                branch=branch_names_by_property.get(allocation["property_id"], ""),
+                record_property_id=allocation["property_id"],
+                property_name=allocation["property"],
+                unit=allocation["unit_code"] or "",
+                counterparty=allocation["vendor"],
+                item=allocation["ticket_title"],
+                reference=f'Allocation {allocation["id"]} / Ticket {allocation["ticket_id"]}',
+                status="allocated",
+                amount=allocation["amount"],
+                details=(
+                    f'{allocation["description"]}; Reason: {allocation["reason"]}; '
+                    f'Allocated at: {allocation["allocated_at"]}'
+                ),
             )
-        writer.writerow(["trust_deposits", "", "", "total_held", trust_deposits_total, ""])
         for deposit in trust_deposits:
-            writer.writerow(
-                [
+            deposit_context = {
+                "branch": branch_names_by_property.get(deposit["property_id"], ""),
+                "record_property_id": deposit["property_id"],
+                "property_name": deposit["property"],
+                "unit": deposit["unit_code"],
+                "counterparty": deposit["tenant_name"],
+            }
+            write_record(
+                "trust_deposit",
+                **deposit_context,
+                item="security_deposit_target",
+                amount=deposit["security_deposit_target"],
+            )
+            for utility in deposit["utility_deposits"]:
+                write_record(
                     "trust_deposit",
-                    deposit["property_id"],
-                    deposit["property"],
-                    f'{deposit["unit_code"]} · {deposit["tenant_name"]}',
-                    deposit["balance"],
-                    "held",
-                ]
+                    **deposit_context,
+                    item=f'utility_deposit_target: {utility["name"]}',
+                    amount=utility["amount"],
+                    details=utility["utility_type"],
+                )
+            write_record(
+                "trust_deposit",
+                **deposit_context,
+                item="total_deposit_target",
+                amount=deposit["target_amount"],
             )
+            write_record(
+                "trust_deposit",
+                **deposit_context,
+                item="balance_held",
+                amount=deposit["balance"],
+            )
+        write_record(
+            "trust_deposit_summary",
+            item="total_deposits_held",
+            amount=trust_deposits_total,
+        )
         for remittance in latest_remittances.values():
-            writer.writerow(
-                [
-                    "remittance",
-                    "",
-                    f'{remittance["period_start"]} to {remittance["period_end"]}',
-                    f'net_payout; reference={remittance["payout_reference"] or ""}',
-                    remittance["summary"]["net_payout"],
-                    remittance["status"],
-                ]
+            write_record(
+                "remittance",
+                record_period_start=remittance["period_start"],
+                record_period_end=remittance["period_end"],
+                branch="All landlord branches",
+                item="net_payout",
+                reference=remittance["payout_reference"] or f'Revision {remittance["revision"]}',
+                status=remittance["status"],
+                amount=remittance["summary"]["net_payout"],
+                details=(
+                    f'Payout date: {remittance["payout_date"] or ""}; '
+                    f'MRI filing mode: {remittance["mri_filing_mode"] or ""}'
+                ),
             )
+        write_record(
+            "note",
+            item="statement_scope",
+            details=(
+                "Net payout is an estimate, not a payment record. Remittance records remain "
+                "portfolio-wide when a branch or property filter is selected."
+            ),
+        )
         return response
     return JsonResponse(statement)
 
 
 def _landlord_remittance_payload(remittance):
+    snapshot = remittance.statement_snapshot or {}
+    properties = snapshot.get("properties", [])
+    if not isinstance(properties, list):
+        properties = []
+    summary = snapshot.get("summary")
+    if not isinstance(summary, dict):
+        zero = Decimal("0.00")
+        vat = sum(
+            (Decimal(str(item.get("vat_amount") or 0)) for item in properties),
+            zero,
+        )
+        mri = sum(
+            (
+                Decimal(
+                    str(item.get("mri_withheld", item.get("mri_due", 0)) or 0)
+                )
+                for item in properties
+            ),
+            zero,
+        )
+        summary = {
+            "billed_rent": str(
+                sum(
+                    (
+                        Decimal(str(item.get("base_rent_collected") or 0))
+                        for item in properties
+                    ),
+                    zero,
+                )
+            ),
+            "collected_invoice_allocations": str(remittance.collected_amount),
+            "arrears": "0.00",
+            "commission": str(remittance.commission_amount),
+            "expenses": str(remittance.expenses_amount),
+            "maintenance_costs": "0.00",
+            "tax": str(mri),
+            "vat": str(vat),
+            "net_payout": str(remittance.net_payout),
+        }
+    else:
+        summary = dict(summary)
+        summary.setdefault("vat", "0.00")
     return {
         "id": remittance.pk,
         "landlord": {
             "id": remittance.landlord_id,
             "name": remittance.landlord.name,
         },
+        "branch_id": remittance.landlord.branch_id,
+        "branch_name": remittance.landlord.branch.name,
         "period_start": remittance.period_start.isoformat(),
         "period_end": remittance.period_end.isoformat(),
         "revision": remittance.revision,
-        "summary": remittance.statement_snapshot["summary"],
-        "commission_status": remittance.statement_snapshot["commission_status"],
-        "tax_status": remittance.statement_snapshot["tax_status"],
+        "summary": summary,
+        "properties": properties,
+        "commission_status": snapshot.get("commission_status", "configured"),
+        "tax_status": snapshot.get("tax_status", "configured"),
+        "mri_filing_mode": snapshot.get("mri_filing_mode"),
         "status": remittance.status,
         "prepared_by": remittance.prepared_by_id,
         "reviewed_by": remittance.reviewed_by_id,
@@ -13582,6 +15952,239 @@ def _landlord_remittance_payload(remittance):
         "payout_recorded_by": remittance.payout_recorded_by_id,
         "created_at": remittance.created_at.isoformat(),
     }
+
+
+def _landlord_remittance_statement_pdf(remittance):
+    payload = _landlord_remittance_payload(remittance)
+    property_rows = [
+        row for row in payload["properties"]
+        if isinstance(row, dict)
+    ]
+
+    def amount(value):
+        return Decimal(str(value or "0.00"))
+
+    mri_withheld = sum(
+        (amount(row.get("mri_withheld")) for row in property_rows),
+        Decimal("0.00"),
+    )
+    vat_amount = sum(
+        (amount(row.get("vat_amount")) for row in property_rows),
+        Decimal("0.00"),
+    )
+    pages = []
+    chunks = [property_rows[:16]]
+    chunks.extend(
+        property_rows[index:index + 20]
+        for index in range(16, len(property_rows), 20)
+    )
+    reference = f"REM-{remittance.pk}-R{remittance.revision}"
+    agency_name = remittance.landlord.branch.agency.name
+    for page_index, rows in enumerate(chunks):
+        commands = []
+        _pdf_header(
+            commands,
+            "LANDLORD STATEMENT",
+            reference,
+            agency_name,
+            continued=page_index > 0,
+        )
+        if page_index == 0:
+            _pdf_text(commands, 40, 676, f"Landlord: {payload['landlord']['name']}", size=12, bold=True)
+            _pdf_text(
+                commands,
+                40,
+                657,
+                f"Period: {payload['period_start']} to {payload['period_end']}",
+                size=9,
+            )
+            status_label = payload["status"].replace("_", " ").title()
+            _pdf_text(commands, 40, 640, f"Status: {status_label}", size=9, bold=True)
+            if payload["payout_reference"]:
+                payout_detail = (
+                    f"Payout reference: {payload['payout_reference']} · "
+                    f"recorded {payload['payout_date'] or 'date unavailable'}"
+                )
+            else:
+                payout_detail = "Payout: not recorded"
+            _pdf_text(commands, 40, 624, payout_detail, size=8)
+            filing_mode = payload["mri_filing_mode"]
+            mri_note = (
+                "MRI withheld by agency"
+                if filing_mode == "withheld"
+                else "MRI self-filed by landlord"
+                if filing_mode == "self_filed"
+                else "MRI filing mode not recorded"
+            )
+            _pdf_text(commands, 40, 607, mri_note, size=8, color=_PDF_MUTED)
+            cards = [
+                ("Collected", remittance.collected_amount),
+                ("Commission", remittance.commission_amount),
+                ("Expenses", remittance.expenses_amount),
+            ]
+            if property_rows:
+                cards.extend(
+                    (
+                        ("MRI withheld", mri_withheld),
+                        ("VAT", vat_amount),
+                    )
+                )
+            else:
+                cards.append(("Tax recorded", remittance.tax_amount or Decimal("0.00")))
+            cards.append(("Net payout", remittance.net_payout))
+            for index, (label, value) in enumerate(cards):
+                row_index, column_index = divmod(index, 3)
+                x = 40 + column_index * 180
+                y = 543 - row_index * 48
+                _pdf_rect(commands, x, y, 168, 40, _PDF_PALE, border=_PDF_BORDER)
+                _pdf_text(commands, x + 8, y + 25, label.upper(), size=7, bold=True, color=_PDF_MUTED)
+                _pdf_text(commands, x + 8, y + 9, f"KES {amount(value):,.2f}", size=9, bold=True)
+            table_top = 435
+        else:
+            _pdf_text(commands, 40, 674, f"Landlord: {payload['landlord']['name']}", size=10, bold=True)
+            _pdf_text(commands, 40, 658, f"Period: {payload['period_start']} to {payload['period_end']}", size=8)
+            table_top = 625
+
+        _pdf_rect(commands, 40, table_top - 18, 532, 21, _PDF_DARK)
+        _pdf_text(commands, 47, table_top - 11, "Property", size=7, bold=True, color=_PDF_WHITE)
+        for right, label in (
+            (302, "Rent"),
+            (356, "Fee"),
+            (410, "Expense"),
+            (464, "MRI held"),
+            (516, "VAT"),
+            (570, "Net"),
+        ):
+            _pdf_right_text(commands, right, table_top - 11, label, size=7, bold=True, color=_PDF_WHITE)
+        row_y = table_top - 35
+        for row in rows:
+            property_name = textwrap.shorten(
+                str(row.get("property_name") or "Property"),
+                width=36,
+                placeholder="...",
+            )
+            _pdf_text(commands, 47, row_y, property_name, size=7.5)
+            for right, field in (
+                (302, "base_rent_collected"),
+                (356, "commission_amount"),
+                (410, "expenses_amount"),
+                (464, "mri_withheld"),
+                (516, "vat_amount"),
+                (570, "net_payout"),
+            ):
+                _pdf_right_text(
+                    commands,
+                    right,
+                    row_y,
+                    f"{amount(row.get(field)):,.2f}",
+                    size=7,
+                )
+            _pdf_line(commands, 40, row_y - 7, 572, row_y - 7)
+            row_y -= 20
+        if not rows:
+            _pdf_text(commands, 47, row_y, "No property-level breakdown was recorded.", size=8, color=_PDF_MUTED)
+        _pdf_footer(commands, reference, agency_name)
+        pages.append(commands)
+    return _branded_pdf(pages)
+
+
+@require_GET
+def landlord_remittance_statement_pdf(request, remittance_id):
+    error = _landlord_portal_error(request)
+    if error:
+        return error
+
+    remittance = (
+        LandlordRemittance.objects.filter(
+            pk=remittance_id,
+            landlord__portal_user=request.user,
+            status__in=(
+                LandlordRemittance.STATUS_APPROVED,
+                LandlordRemittance.STATUS_PAID,
+                LandlordRemittance.STATUS_NO_PAYOUT,
+            ),
+        )
+        .select_related("landlord__branch__agency")
+        .first()
+    )
+    if remittance is None:
+        return _problem(
+            404,
+            "Statement not found",
+            "No finalized remittance statement is available.",
+            "landlord-statement-not-found",
+        )
+
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "snapshot": remittance.statement_snapshot,
+                "status": remittance.status,
+                "payout_reference": remittance.payout_reference,
+                "payout_date": remittance.payout_date.isoformat() if remittance.payout_date else None,
+            },
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()[:20]
+    storage_key = (
+        f"statements/{remittance.landlord.branch.agency_id}/"
+        f"landlord-{remittance.landlord_id}/"
+        f"remittance-{remittance.pk}-r{remittance.revision}-{fingerprint}.pdf"
+    )
+    try:
+        content = read_private_object(storage_key)
+    except ClientError as error:
+        error_code = error.response.get("Error", {}).get("Code")
+        if error_code not in {"404", "NoSuchKey", "NotFound"}:
+            logger.exception("Could not retrieve landlord statement %s.", remittance.pk)
+            return _problem(
+                503,
+                "Statement storage unavailable",
+                "The statement PDF could not be retrieved. Please try again later.",
+                "landlord-statement-storage-unavailable",
+            )
+        try:
+            content = _landlord_remittance_statement_pdf(remittance)
+            upload_private_object(storage_key, content, "application/pdf")
+        except (BotoCoreError, ClientError, ImproperlyConfigured, OSError, InvalidOperation, ValueError):
+            logger.exception("Could not generate or store landlord statement %s.", remittance.pk)
+            return _problem(
+                503,
+                "Statement storage unavailable",
+                "The statement PDF could not be generated or stored. Please try again later.",
+                "landlord-statement-storage-unavailable",
+            )
+    except (BotoCoreError, ImproperlyConfigured, OSError):
+        logger.exception("Could not retrieve landlord statement %s.", remittance.pk)
+        return _problem(
+            503,
+            "Statement storage unavailable",
+            "The statement PDF could not be retrieved. Please try again later.",
+            "landlord-statement-storage-unavailable",
+        )
+
+    record_audit_event(
+        request,
+        "landlord_statement.pdf_downloaded",
+        "LandlordStatement",
+        new_values={
+            "landlord_id": remittance.landlord_id,
+            "remittance_id": remittance.pk,
+            "revision": remittance.revision,
+            "period_start": remittance.period_start.isoformat(),
+            "period_end": remittance.period_end.isoformat(),
+        },
+        agency=remittance.landlord.branch.agency,
+    )
+    response = HttpResponse(content, content_type="application/pdf")
+    response["Content-Disposition"] = (
+        f'attachment; filename="landlord-statement-{remittance.period_start.isoformat()}-'
+        f'{remittance.period_end.isoformat()}-r{remittance.revision}.pdf"'
+    )
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @require_GET
@@ -13596,8 +16199,21 @@ def list_landlord_remittances(request):
         landlords = _accessible_landlords(request.user)
         remittances = LandlordRemittance.objects.filter(
             landlord__in=landlords
-        ).select_related("landlord", "prepared_by", "reviewed_by", "payout_recorded_by")
-        landlord_options = list(landlords.order_by("name", "id").values("id", "name"))
+        ).select_related(
+            "landlord",
+            "landlord__branch",
+            "prepared_by",
+            "reviewed_by",
+            "payout_recorded_by",
+        )
+        landlord_options = list(
+            landlords.order_by("name", "id").values(
+                "id",
+                "name",
+                "branch_id",
+                "branch__name",
+            )
+        )
     else:
         landlord = Landlord.objects.filter(portal_user=request.user).first()
         if landlord is None:
@@ -13608,9 +16224,20 @@ def list_landlord_remittances(request):
                 "landlord-remittance-access-denied",
             )
         remittances = LandlordRemittance.objects.filter(landlord=landlord).select_related(
-            "landlord", "prepared_by", "reviewed_by", "payout_recorded_by"
+            "landlord",
+            "landlord__branch",
+            "prepared_by",
+            "reviewed_by",
+            "payout_recorded_by",
         )
-        landlord_options = [{"id": landlord.pk, "name": landlord.name}]
+        landlord_options = [
+            {
+                "id": landlord.pk,
+                "name": landlord.name,
+                "branch_id": landlord.branch_id,
+                "branch__name": landlord.branch.name,
+            }
+        ]
 
     return JsonResponse({
         "landlords": landlord_options,
@@ -13732,9 +16359,7 @@ def decide_landlord_remittance(request, remittance_id):
     error = _move_out_staff_error(request)
     if error:
         return error
-    if not (
-        _has_manager_access(request.user)
-    ):
+    if not _has_explicit_manager_access(request.user):
         return _problem(
             403,
             "Permission denied",
@@ -13751,15 +16376,15 @@ def decide_landlord_remittance(request, remittance_id):
             "invalid-landlord-remittance-decision",
         )
     review_note = str(body.get("review_note") or "").strip()
-    if action == "reject" and not review_note:
+    if not review_note:
         return _problem(
             400,
             "Invalid decision",
-            "A review_note is required when rejecting a remittance.",
+            "A review_note is required for every remittance decision.",
             "invalid-landlord-remittance-decision",
         )
     with transaction.atomic():
-        remittance = LandlordRemittance.objects.select_for_update().filter(
+        remittance = LandlordRemittance.objects.select_for_update(of=("self",)).filter(
             pk=remittance_id,
             landlord__in=_accessible_landlords(
                 request.user,
@@ -13787,6 +16412,12 @@ def decide_landlord_remittance(request, remittance_id):
                 "The remittance preparer cannot review their own remittance.",
                 "landlord-remittance-self-approval-denied",
             )
+        self_landlord_error = _staff_self_landlord_error(
+            request,
+            remittance.landlord,
+        )
+        if self_landlord_error:
+            return self_landlord_error
         remittance.status = (
             LandlordRemittance.STATUS_REJECTED
             if action == "reject"
@@ -13819,7 +16450,10 @@ def decide_landlord_remittance(request, remittance_id):
             request,
             f"landlord_remittance.{remittance.status}",
             "LandlordRemittance",
-            new_values=_landlord_remittance_payload(remittance),
+            new_values={
+                **_landlord_remittance_payload(remittance),
+                "decision_reason": review_note,
+            },
         )
     return JsonResponse({"remittance": _landlord_remittance_payload(remittance)})
 
@@ -13903,6 +16537,20 @@ def record_landlord_remittance_payout(request, remittance_id):
                 "invalid-landlord-remittance-payout",
             )
         try:
+            post_landlord_remittance_payout(
+                remittance=remittance,
+                paid_by=request.user,
+                payment_reference=reference,
+                payout_date=payout_date,
+            )
+        except ValidationError as exc:
+            return _problem(
+                409,
+                "Remittance accounting unavailable",
+                str(exc),
+                "landlord-remittance-accounting-failed",
+            )
+        try:
             with transaction.atomic():
                 remittance.save(update_fields=[
                     "status",
@@ -13912,6 +16560,7 @@ def record_landlord_remittance_payout(request, remittance_id):
                     "updated_at",
                 ])
         except IntegrityError:
+            transaction.set_rollback(True)
             return _problem(
                 409,
                 "Duplicate payout reference",
@@ -16576,11 +19225,171 @@ def create_property(request):
         security_deposit = body.get("security_deposit", 0)
         water_deposit = body.get("water_deposit", 0)
         default_water_rate = body.get("default_water_rate", 0)
+    tax_classification = body.get(
+        "tax_classification",
+        Property.TAX_CLASSIFICATION_UNCLASSIFIED,
+    )
+    if not isinstance(tax_classification, str) or tax_classification not in {
+        Property.TAX_CLASSIFICATION_UNCLASSIFIED,
+        Property.TAX_CLASSIFICATION_RESIDENTIAL,
+        Property.TAX_CLASSIFICATION_COMMERCIAL,
+    }:
+        return _problem(
+            400,
+            "Invalid tax classification",
+            "Choose unclassified, residential, or commercial.",
+            "invalid-property-tax-classification",
+        )
+    agreement_data = body.get("management_agreement")
+    prepared_agreement = None
+    prepared_payout_details = None
+    if agreement_data is not None:
+        if not isinstance(agreement_data, dict):
+            return _problem(
+                400,
+                "Invalid management agreement",
+                "management_agreement must be an object.",
+                "invalid-management-agreement",
+            )
+        if landlord is None:
+            return _problem(
+                400,
+                "Landlord required",
+                "Select a landlord before registering a property management agreement.",
+                "property-landlord-required",
+            )
+        if not (landlord.kra_pin or "").strip():
+            return _problem(
+                400,
+                "Landlord KRA PIN required",
+                "Add the landlord's KRA PIN before registering this property.",
+                "landlord-kra-pin-required",
+            )
+        if "payout_details" in agreement_data:
+            try:
+                prepared_payout_details = _validated_landlord_payout_details(
+                    agreement_data["payout_details"]
+                )
+            except ValueError as validation_error:
+                return _problem(
+                    400,
+                    "Invalid payout destination",
+                    str(validation_error),
+                    "invalid-landlord-payout-details",
+                )
+        if prepared_payout_details is None and (
+            not isinstance(landlord.payout_details, dict)
+            or landlord.payout_details.get("verified") is not True
+            or landlord.payout_details.get("method") not in {"bank_eft", "mpesa_b2c"}
+        ):
+            return _problem(
+                400,
+                "Verified payout destination required",
+                "Add and verify the landlord's Bank EFT or M-Pesa B2C destination before registering this property.",
+                "landlord-payout-destination-required",
+            )
+        if tax_classification not in {
+            Property.TAX_CLASSIFICATION_RESIDENTIAL,
+            Property.TAX_CLASSIFICATION_COMMERCIAL,
+        }:
+            return _problem(
+                400,
+                "Property classification required",
+                "Choose residential or commercial for the property agreement.",
+                "invalid-property-tax-classification",
+            )
+        commission_model = agreement_data.get("commission_model")
+        if not isinstance(commission_model, str) or commission_model not in {
+            "percentage",
+            "fixed",
+            "mixed",
+        }:
+            return _problem(
+                400,
+                "Invalid commission model",
+                "Choose percentage, fixed, or mixed.",
+                "invalid-commission-model",
+            )
+        try:
+            commission_rate = amount(
+                agreement_data.get("commission_rate", 0),
+                "Commission rate",
+            )
+            fixed_fee = amount(agreement_data.get("fixed_fee", 0), "Fixed fee")
+            effective_from = date.fromisoformat(agreement_data["effective_from"])
+        except (KeyError, TypeError, ValueError) as validation_error:
+            return _problem(
+                400,
+                "Invalid management agreement",
+                str(validation_error),
+                "invalid-management-agreement",
+            )
+        if effective_from != next_month_start():
+            return _problem(
+                400,
+                "Invalid agreement effective date",
+                f"The initial agreement must take effect on {next_month_start().isoformat()}.",
+                "invalid-agreement-effective-date",
+            )
+        if (
+            commission_model in {"percentage", "mixed"}
+            and (commission_rate <= 0 or commission_rate > 100)
+        ):
+            return _problem(
+                400,
+                "Invalid commission rate",
+                "Percentage-based agreements require a rate greater than 0 and no more than 100.",
+                "invalid-commission-rate",
+            )
+        if commission_model in {"fixed", "mixed"} and fixed_fee <= 0:
+            return _problem(
+                400,
+                "Invalid fixed fee",
+                "Fixed and mixed agreements require a fixed fee greater than 0.",
+                "invalid-fixed-fee",
+            )
+        if commission_model == "fixed":
+            commission_rate = Decimal("0")
+        elif commission_model == "percentage":
+            fixed_fee = Decimal("0")
+        mri_enabled = agreement_data.get("mri_enabled")
+        if not isinstance(mri_enabled, bool):
+            return _problem(
+                400,
+                "Invalid MRI withholding setting",
+                "mri_enabled must be true or false.",
+                "invalid-mri-withholding",
+            )
+        if tax_classification == Property.TAX_CLASSIFICATION_COMMERCIAL and mri_enabled:
+            return _problem(
+                400,
+                "Commercial properties are MRI exempt",
+                "Commercial properties cannot have residential MRI withholding enabled.",
+                "invalid-mri-withholding",
+            )
+        prepared_agreement = {
+            "effective_from": effective_from,
+            "commission_model": commission_model,
+            "commission_rate": commission_rate,
+            "fixed_fee": fixed_fee,
+            "mri_enabled": mri_enabled,
+            "terms": {
+                "property_classification": tax_classification,
+                "mri_mode": (
+                    "exempt_commercial"
+                    if tax_classification == Property.TAX_CLASSIFICATION_COMMERCIAL
+                    else "agency_withholds"
+                    if mri_enabled
+                    else "landlord_self_files"
+                ),
+            },
+        }
     property_obj = Property(
         branch=branch,
         landlord=landlord,
         name=body["name"].strip(),
         property_type=body["property_type"].strip(),
+        tax_classification=tax_classification,
         location=body["location"].strip(),
         address=str(body.get("address") or "").strip(),
         rent_due_day=body.get("rent_due_day", 10),
@@ -16631,8 +19440,48 @@ def create_property(request):
         )
     try:
         with transaction.atomic():
+            if prepared_payout_details:
+                old_payout_details = landlord.payout_details
+                landlord.payout_details = {
+                    **prepared_payout_details,
+                    "verified_by": request.user.pk,
+                    "verified_at": timezone.now().isoformat(),
+                }
+                landlord.save(update_fields=["payout_details", "updated_at"])
+                record_audit_event(
+                    request,
+                    "landlord.payout_destination_updated",
+                    "Landlord",
+                    old_values={
+                        "payout_details": _redacted_payout_details(
+                            old_payout_details
+                            if isinstance(old_payout_details, dict)
+                            else {}
+                        ),
+                    },
+                    new_values={
+                        "payout_details": _redacted_payout_details(
+                            landlord.payout_details
+                        ),
+                    },
+                    agency=branch.agency,
+                )
             property_obj.full_clean()
             property_obj.save()
+            agreement = None
+            if prepared_agreement:
+                agreement = ManagementAgreement(
+                    landlord=landlord,
+                    property=property_obj,
+                    effective_from=prepared_agreement["effective_from"],
+                    commission_model=prepared_agreement["commission_model"],
+                    commission_rate=prepared_agreement["commission_rate"],
+                    fixed_fee=prepared_agreement["fixed_fee"],
+                    mri_enabled=prepared_agreement["mri_enabled"],
+                    terms=prepared_agreement["terms"],
+                )
+                agreement.full_clean()
+                agreement.save()
             for unit_type_data in prepared_unit_types:
                 utilities = unit_type_data.pop("utilities")
                 unit_type = PropertyUnitType(
@@ -16659,6 +19508,13 @@ def create_property(request):
                     for caretaker in caretakers
                 ]
             )
+            if agreement:
+                record_audit_event(
+                    request,
+                    "management_agreement.created",
+                    "ManagementAgreement",
+                    new_values=_agreement_audit_values(agreement),
+                )
     except (ValidationError, IntegrityError, ValueError) as error:
         detail = error.message_dict if isinstance(error, ValidationError) else str(error)
         return _problem(400, "Invalid property", str(detail), "invalid-property")
@@ -16675,6 +19531,7 @@ def create_property(request):
     return JsonResponse(
         {
             "property": _property_payload(property_obj),
+            **({"agreement": _agreement_payload(agreement)} if prepared_agreement else {}),
             "units": [],
         },
         status=201,
@@ -18595,6 +21452,7 @@ def create_tenancy_invoice(request, tenancy_id):
                     InvoiceLine(
                         invoice=invoice,
                         charge_type=charge.charge_type,
+                        charge_category=charge_category_for(charge.charge_type, charge.name),
                         description=charge.name,
                         amount=charge.amount,
                         metadata={"unit_charge_id": charge.pk},
@@ -18900,9 +21758,11 @@ def _monthly_ledger_invoices(properties):
         Invoice.objects.filter(
             tenancy__unit__property__in=properties,
             status=Invoice.STATUS_ISSUED,
+            invoice_type=Invoice.TYPE_STANDARD,
             lines__charge_type__in=(UnitCharge.CHARGE_RENT, UnitCharge.CHARGE_RECURRING, "utility"),
         )
         .exclude(lines__metadata__migration_opening_balance=True)
+        .exclude(lines__metadata__move_in_charge_id__isnull=False)
         .distinct()
     )
 
@@ -19180,6 +22040,240 @@ def property_officer_monthly_ledger(request):
     return JsonResponse({"month": month, "as_of": as_of.isoformat(), "summary": summary, "ledger": rows})
 
 
+def _property_officer_ledger_period(request):
+    month = request.GET.get("month") or timezone.localdate().strftime("%Y-%m")
+    try:
+        start = datetime.strptime(month, "%Y-%m").date()
+    except (TypeError, ValueError):
+        return None, None, _problem(
+            400,
+            "Invalid month",
+            "month must use the YYYY-MM format.",
+            "invalid-month",
+        )
+    if start.strftime("%Y-%m") != month:
+        return None, None, _problem(
+            400,
+            "Invalid month",
+            "month must use the YYYY-MM format.",
+            "invalid-month",
+        )
+    if start > timezone.localdate().replace(day=1):
+        return None, None, _problem(
+            400,
+            "Invalid month",
+            "Future months are not available.",
+            "invalid-month",
+        )
+    next_month = (
+        date(start.year + 1, 1, 1)
+        if start.month == 12
+        else date(start.year, start.month + 1, 1)
+    )
+    return start, next_month - timedelta(days=1), None
+
+
+@require_GET
+def property_officer_move_in_ledger(request):
+    properties, error = _property_officer_monthly_ledger_properties(request)
+    if error:
+        return error
+    start, end, error = _property_officer_ledger_period(request)
+    if error:
+        return error
+    status_filter = request.GET.get("status", "all")
+    if status_filter not in {"all", "unpaid", "partial", "cleared"}:
+        return _problem(
+            400,
+            "Invalid status",
+            "status must be all, unpaid, partial, or cleared.",
+            "invalid-ledger-status",
+        )
+    invoices = list(
+        Invoice.objects.filter(
+            tenancy__unit__property__in=properties,
+            status=Invoice.STATUS_ISSUED,
+            period_start__range=(start, end),
+            lines__metadata__move_in_charge_id__isnull=False,
+        )
+        .distinct()
+        .select_related("tenancy__tenant", "tenancy__unit__property__branch")
+        .prefetch_related("lines")
+        .order_by("tenancy__unit__property__name", "tenancy__unit__code", "id")
+    )
+    invoice_ids = [invoice.pk for invoice in invoices]
+    allocation_rows = (
+        PaymentAllocation.objects.filter(invoice_id__in=invoice_ids)
+        .exclude(
+            payment__instrument_status__in=(
+                Payment.INSTRUMENT_PENDING,
+                Payment.INSTRUMENT_BOUNCED,
+            )
+        )
+        .select_related("payment")
+        .order_by("payment__received_at", "id")
+    )
+    allocations_by_invoice = {}
+    for allocation in allocation_rows:
+        allocations_by_invoice.setdefault(allocation.invoice_id, []).append(allocation)
+
+    records = []
+    for invoice in invoices:
+        rent = Decimal("0.00")
+        fixed_utilities = Decimal("0.00")
+        security_deposit = Decimal("0.00")
+        utility_deposits = Decimal("0.00")
+        other = Decimal("0.00")
+        deposit_lines = []
+        for line in invoice.lines.all():
+            if line.charge_type == MoveInCharge.CHARGE_RENT:
+                rent += line.amount
+            elif line.charge_type == MoveInCharge.CHARGE_RECURRING:
+                fixed_utilities += line.amount
+            elif line.charge_type == MoveInCharge.CHARGE_DEPOSIT:
+                if "security" in line.description.casefold():
+                    security_deposit += line.amount
+                else:
+                    utility_deposits += line.amount
+                deposit_lines.append({
+                    "description": line.description,
+                    "amount": str(line.amount),
+                })
+            elif line.charge_type != "balance":
+                other += line.amount
+        allocations = allocations_by_invoice.get(invoice.pk, [])
+        paid = sum((item.amount for item in allocations), Decimal("0.00"))
+        balance = max(invoice.total - paid, Decimal("0.00"))
+        payment_status = (
+            "cleared"
+            if balance == 0
+            else "partial"
+            if paid > 0
+            else "unpaid"
+        )
+        if status_filter != "all" and status_filter != payment_status:
+            continue
+        tenancy = invoice.tenancy
+        property_obj = tenancy.unit.property
+        records.append({
+            "id": invoice.pk,
+            "invoice_number": invoice.number,
+            "property_id": property_obj.pk,
+            "property_name": property_obj.name,
+            "branch_id": property_obj.branch_id,
+            "branch_name": property_obj.branch.name,
+            "unit_id": tenancy.unit_id,
+            "unit_code": tenancy.unit.code,
+            "tenancy_id": tenancy.pk,
+            "tenant_name": tenancy.tenant.name,
+            "move_in_date": tenancy.start_date.isoformat(),
+            "period_start": invoice.period_start.isoformat(),
+            "rent": str(rent),
+            "fixed_utilities": str(fixed_utilities),
+            "rent_and_utilities": str(rent + fixed_utilities),
+            "security_deposit": str(security_deposit),
+            "utility_deposits": str(utility_deposits),
+            "deposit_lines": deposit_lines,
+            "other": str(other),
+            "total": str(invoice.total),
+            "paid": str(paid),
+            "balance": str(balance),
+            "payment_status": payment_status,
+            "payments": [
+                {
+                    "id": allocation.payment_id,
+                    "reference": allocation.payment.reference,
+                    "amount": str(allocation.amount),
+                    "received_at": allocation.payment.received_at.isoformat(),
+                }
+                for allocation in allocations
+            ],
+        })
+    zero = Decimal("0.00")
+    return JsonResponse({
+        "month": start.strftime("%Y-%m"),
+        "summary": {
+            "records": len(records),
+            "rent_and_utilities": str(sum((Decimal(row["rent_and_utilities"]) for row in records), zero)),
+            "security_deposits": str(sum((Decimal(row["security_deposit"]) for row in records), zero)),
+            "utility_deposits": str(sum((Decimal(row["utility_deposits"]) for row in records), zero)),
+            "invoiced": str(sum((Decimal(row["total"]) for row in records), zero)),
+            "paid": str(sum((Decimal(row["paid"]) for row in records), zero)),
+            "balance": str(sum((Decimal(row["balance"]) for row in records), zero)),
+        },
+        "ledger": records,
+    })
+
+
+@require_GET
+def property_officer_move_out_ledger(request):
+    properties, error = _property_officer_monthly_ledger_properties(request)
+    if error:
+        return error
+    start, end, error = _property_officer_ledger_period(request)
+    if error:
+        return error
+    status_filter = request.GET.get("status", "all")
+    if status_filter not in {"all", "issued", "paid"}:
+        return _problem(
+            400,
+            "Invalid status",
+            "status must be all, issued, or paid.",
+            "invalid-ledger-status",
+        )
+    base = MoveOutRefundInvoice.objects.filter(
+        settlement__tenancy__unit__property__in=properties,
+    ).exclude(status=MoveOutRefundInvoice.STATUS_VOID)
+    issued_in_period = base.filter(issued_at__date__range=(start, end))
+    paid_in_period = base.filter(
+        status=MoveOutRefundInvoice.STATUS_PAID,
+        payout_date__range=(start, end),
+    )
+    invoices = base.filter(
+        Q(issued_at__date__range=(start, end))
+        | Q(payout_date__range=(start, end))
+    )
+    if status_filter != "all":
+        invoices = invoices.filter(status=status_filter)
+    invoices = invoices.select_related(
+        "settlement__tenancy__tenant",
+        "settlement__tenancy__unit__property__branch",
+        "issued_by",
+        "paid_by",
+    ).order_by("-issued_at", "-id")
+    zero = Decimal("0.00")
+    return JsonResponse({
+        "month": start.strftime("%Y-%m"),
+        "summary": {
+            "issued": str(issued_in_period.aggregate(total=Sum("refund_amount"))["total"] or zero),
+            "refunded": str(paid_in_period.aggregate(total=Sum("refund_amount"))["total"] or zero),
+            "issued_count": issued_in_period.count(),
+            "paid_count": paid_in_period.count(),
+        },
+        "ledger": [
+            {
+                "id": invoice.pk,
+                "number": invoice.number,
+                "revision": invoice.revision,
+                "property_id": invoice.settlement.tenancy.unit.property_id,
+                "property_name": invoice.settlement.tenancy.unit.property.name,
+                "branch_id": invoice.settlement.tenancy.unit.property.branch_id,
+                "branch_name": invoice.settlement.tenancy.unit.property.branch.name,
+                "unit_code": invoice.settlement.tenancy.unit.code,
+                "tenancy_id": invoice.settlement.tenancy_id,
+                "tenant_name": invoice.settlement.tenancy.tenant.name,
+                "issued_at": invoice.issued_at.isoformat(),
+                "refund_amount": str(invoice.refund_amount),
+                "status": invoice.status,
+                "deduction_from_deposit": str(invoice.settlement.deduction_from_deposit),
+                "payout_reference": invoice.payout_reference or None,
+                "payout_date": invoice.payout_date.isoformat() if invoice.payout_date else None,
+            }
+            for invoice in invoices
+        ],
+    })
+
+
 def _waiver_manager_error(request):
     if not request.user.is_authenticated:
         return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
@@ -19206,11 +22300,17 @@ def create_demand_letter(request, invoice_id):
     error = _waiver_manager_error(request)
     if error:
         return error
-    invoice = Invoice.objects.filter(
+    branch_id, branch_error = _manager_optional_branch_id(request)
+    if branch_error:
+        return branch_error
+    invoice_query = Invoice.objects.filter(
         pk=invoice_id,
         tenancy__unit__property__in=_accessible_manager_properties(request.user),
         status=Invoice.STATUS_ISSUED,
-    ).select_related("tenancy__tenant").first()
+    )
+    if branch_id is not None:
+        invoice_query = invoice_query.filter(tenancy__unit__property__branch_id=branch_id)
+    invoice = invoice_query.select_related("tenancy__tenant").first()
     if invoice is None:
         return _problem(404, "Invoice not found", "The invoice is unavailable or outside your access scope.", "invoice-not-found")
     issued_on = timezone.localdate()
@@ -19248,10 +22348,16 @@ def create_payment_plan(request, tenancy_id):
     error = _waiver_manager_error(request)
     if error:
         return error
-    tenancy = Tenancy.objects.filter(
+    branch_id, branch_error = _manager_optional_branch_id(request)
+    if branch_error:
+        return branch_error
+    tenancy_query = Tenancy.objects.filter(
         pk=tenancy_id,
         unit__property__in=_accessible_manager_properties(request.user),
-    ).first()
+    )
+    if branch_id is not None:
+        tenancy_query = tenancy_query.filter(unit__property__branch_id=branch_id)
+    tenancy = tenancy_query.first()
     if tenancy is None:
         return _problem(404, "Tenancy not found", "The tenancy is unavailable or outside your access scope.", "tenancy-not-found")
     body = _json_body(request)
@@ -19353,7 +22459,10 @@ def _create_move_in_package_for_tenancy(tenancy):
         expected_move_in_date=tenancy.start_date,
         status__in=(MoveInSettlement.STATUS_PAID, MoveInSettlement.STATUS_ACTIVE),
     ).first()
-    included_charge_types = [UnitCharge.CHARGE_RENT]
+    included_charge_types = [
+        UnitCharge.CHARGE_RENT,
+        UnitCharge.CHARGE_RECURRING,
+    ]
     if settlement is None:
         included_charge_types.append(UnitCharge.CHARGE_DEPOSIT)
     month_days = calendar.monthrange(
@@ -19375,7 +22484,7 @@ def _create_move_in_package_for_tenancy(tenancy):
         charge_key = (
             charge.charge_type,
             charge.name.casefold()
-            if charge.charge_type == UnitCharge.CHARGE_DEPOSIT
+            if charge.charge_type != UnitCharge.CHARGE_RENT
             else charge.charge_type,
         )
         if charge_key in seen_charges:
@@ -19566,6 +22675,11 @@ def _create_move_in_invoice_for_tenancy(tenancy, package):
             InvoiceLine(
                 invoice=invoice,
                 charge_type=charge.charge_type,
+                charge_category=charge_category_for(
+                    charge.charge_type,
+                    charge.description,
+                    {"move_in_charge_id": charge.pk},
+                ),
                 description=charge.description,
                 amount=charge.amount,
                 metadata={
@@ -19771,18 +22885,17 @@ def _materialize_move_in_payment(
     allocation_created = False
     if allocations:
         if (
-            len(allocations) != 1
-            or allocations[0].invoice_id != invoice.pk
-            or allocations[0].amount != invoice.total
+            {allocation.invoice_id for allocation in allocations} != {invoice.pk}
+            or sum((allocation.amount for allocation in allocations), Decimal("0.00")) != invoice.total
         ):
             raise ValidationError(
                 "The payment reference is already allocated to another invoice."
             )
     else:
-        PaymentAllocation.objects.create(
+        allocate_move_in_invoice_payment(
+            move_in_payment=move_in_payment,
             payment=payment,
             invoice=invoice,
-            amount=invoice.total,
         )
         allocation_created = True
 
@@ -21079,7 +24192,20 @@ def list_tenants(request):
     error = _tenant_access_error(request)
     if error:
         return error
-    tenants = _accessible_tenants(request.user).prefetch_related("documents")
+    tenants = _accessible_tenants(request.user).annotate(
+        has_active_tenancy=Exists(
+            Tenancy.objects.filter(
+                tenant_id=OuterRef("pk"),
+                status=Tenancy.STATUS_ACTIVE,
+            )
+        ),
+        has_pending_blacklist_review=Exists(
+            TenantBlacklistReview.objects.filter(
+                tenant_id=OuterRef("pk"),
+                status=TenantBlacklistReview.STATUS_PENDING,
+            )
+        ),
+    ).prefetch_related("documents")
     return JsonResponse({"tenants": [_tenant_payload(tenant) for tenant in tenants]})
 
 
@@ -21120,6 +24246,20 @@ def create_tenant(request):
             "branch_id, tenant_type, name, and phone are required.",
             "invalid-request",
         )
+    if "is_blacklisted" in body and not isinstance(body["is_blacklisted"], bool):
+        return _problem(
+            400,
+            "Invalid request",
+            "is_blacklisted must be a boolean.",
+            "invalid-request",
+        )
+    if body.get("is_blacklisted") or str(body.get("blacklist_reason") or "").strip():
+        return _problem(
+            400,
+            "Manager review required",
+            "Blacklist status can only be set after a Branch Manager approves a documented review request.",
+            "tenant-blacklist-review-required",
+        )
     try:
         branch_id = int(body["branch_id"])
     except (TypeError, ValueError):
@@ -21151,16 +24291,9 @@ def create_tenant(request):
         kra_pin=str(body.get("kra_pin") or "").strip(),
         phone=str(body["phone"]).strip(),
         email=str(body.get("email") or "").strip(),
-        is_blacklisted=body.get("is_blacklisted", False),
-        blacklist_reason=str(body.get("blacklist_reason") or "").strip(),
+        is_blacklisted=False,
+        blacklist_reason="",
     )
-    if not isinstance(tenant.is_blacklisted, bool):
-        return _problem(
-            400,
-            "Invalid request",
-            "is_blacklisted must be a boolean.",
-            "invalid-request",
-        )
     try:
         tenant.full_clean()
         tenant.save()
@@ -21178,6 +24311,86 @@ def create_tenant(request):
         new_values=_tenant_audit_values(tenant),
     )
     return JsonResponse({"tenant": _tenant_payload(tenant)}, status=201)
+
+
+@require_POST
+def create_tenant_blacklist_review(request, tenant_id):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not _has_role(request.user, "Property Officer / Agent"):
+        return _problem(403, "Permission denied", "Property Officer access is required to request a blacklist review.", "blacklist-request-denied")
+    body = _json_body(request)
+    if body is None or set(body) != {"reason", "evidence_summary"}:
+        return _problem(
+            400,
+            "Invalid request",
+            "Provide a reason and a summary of the documented default or damage history.",
+            "invalid-blacklist-request",
+        )
+    reason = body.get("reason")
+    evidence_summary = body.get("evidence_summary")
+    if (
+        not isinstance(reason, str)
+        or not reason.strip()
+        or len(reason.strip()) > 1000
+        or not isinstance(evidence_summary, str)
+        or not evidence_summary.strip()
+        or len(evidence_summary.strip()) > 5000
+    ):
+        return _problem(
+            400,
+            "Invalid request",
+            "Reason must be up to 1000 characters and documented history up to 5000 characters.",
+            "invalid-blacklist-request",
+        )
+    try:
+        with transaction.atomic():
+            tenant = _accessible_tenants(request.user).select_for_update().filter(
+                pk=tenant_id
+            ).first()
+            if tenant is None:
+                return _problem(404, "Tenant not found", "The tenant is unavailable.", "tenant-not-found")
+            if tenant.is_blacklisted:
+                return _problem(409, "Request unavailable", "The tenant is already blacklisted.", "blacklist-request-conflict")
+            if tenant.tenancies.filter(status=Tenancy.STATUS_ACTIVE).exists():
+                return _problem(
+                    409,
+                    "Request unavailable",
+                    "Blacklist reviews are only for former tenants without an active tenancy.",
+                    "active-tenant-blacklist-denied",
+                )
+            review = TenantBlacklistReview(
+                tenant=tenant,
+                requested_by=request.user,
+                reason=reason.strip(),
+                evidence_summary=evidence_summary.strip(),
+            )
+            review.full_clean()
+            review.save()
+            record_audit_event(
+                request,
+                "tenant_blacklist_review.requested",
+                "TenantBlacklistReview",
+                new_values={
+                    "id": review.pk,
+                    "tenant_id": tenant.pk,
+                    "requested_by": request.user.pk,
+                    "reason": review.reason,
+                    "evidence_summary": review.evidence_summary,
+                },
+                agency=tenant.branch.agency,
+            )
+    except IntegrityError:
+        return _problem(
+            409,
+            "Request unavailable",
+            "A blacklist review is already pending for this tenant.",
+            "blacklist-request-conflict",
+        )
+    return JsonResponse(
+        {"review": {"id": review.pk, "tenant_id": tenant.pk, "status": review.status}},
+        status=201,
+    )
 
 
 @require_POST
@@ -21981,9 +25194,15 @@ def _property_expense_payload(expense):
         "effective_from": expense.effective_from.isoformat(),
         "effective_to": expense.effective_to.isoformat() if expense.effective_to else None,
         "next_due_date": expense.next_due_date.isoformat() if expense.next_due_date else None,
+        "expense_period": expense.expense_period.isoformat() if expense.expense_period else None,
+        "receipt_available": bool(expense.receipt_storage_key),
         "submitted_by": expense.submitted_by_id,
         "approved_by": expense.approved_by_id,
         "approved_at": expense.approved_at.isoformat() if expense.approved_at else None,
+        "paid_by": expense.paid_by_id,
+        "paid_at": expense.paid_at.isoformat() if expense.paid_at else None,
+        "payment_reference": expense.payment_reference or None,
+        "journal_entry_id": expense.journal_entry_id,
         "status": expense.status,
         "rejection_reason": expense.rejection_reason or None,
         "approval_threshold": str(threshold),
@@ -22045,6 +25264,13 @@ def create_property_expense(request):
         effective_from = date.fromisoformat(str(body["effective_from"]))
         effective_to = date.fromisoformat(str(body["effective_to"])) if body.get("effective_to") else None
         next_due_date = date.fromisoformat(str(body["next_due_date"])) if body.get("next_due_date") else None
+        expense_period = (
+            date.fromisoformat(str(body["expense_period"]))
+            if body.get("expense_period")
+            else effective_from.replace(day=1)
+        )
+        if expense_period.day != 1:
+            raise ValueError("expense_period must be the first day of its target month.")
         vendor = (
             Vendor.objects.filter(
                 pk=int(body["vendor_id"]),
@@ -22078,6 +25304,7 @@ def create_property_expense(request):
         recurrence=recurrence,
         effective_from=effective_from,
         effective_to=effective_to,
+        expense_period=expense_period,
         next_due_date=next_due_date,
         submitted_by=request.user,
     )
@@ -22104,6 +25331,10 @@ def approve_property_expense(request, expense_id):
         return _problem(404, "Expense not found", "The property expense is unavailable.", "expense-not-found")
     if expense.status != PropertyExpense.STATUS_SUBMITTED:
         return _problem(400, "Invalid expense", "Only submitted expenses can be approved or rejected.", "invalid-expense")
+    body = _json_body(request)
+    if body is None:
+        return _problem(400, "Invalid request", "A JSON object is required.", "invalid-request")
+    approved = body.get("approved", True)
     if expense.submitted_by_id == request.user.pk:
         return _problem(403, "Permission denied", "The submitter cannot approve the same expense.", "expense-approval-denied")
     threshold = _property_expense_threshold(expense)
@@ -22123,10 +25354,15 @@ def approve_property_expense(request, expense_id):
                 "Only authorized property staff can approve expenses above the agreement threshold.",
                 "expense-approval-denied",
             )
-    body = _json_body(request) or {}
-    approved = body.get("approved", True)
     if not isinstance(approved, bool):
         return _problem(400, "Invalid expense", "approved must be a boolean.", "invalid-expense")
+    if approved and not expense.receipt_storage_key:
+        return _problem(
+            409,
+            "Receipt required",
+            "Attach receipt evidence before approving an expense.",
+            "expense-receipt-required",
+        )
     rejection_reason = body.get("rejection_reason")
     if not approved and (not isinstance(rejection_reason, str) or not rejection_reason.strip()):
         return _problem(400, "Invalid expense", "A rejection_reason is required when rejecting.", "invalid-expense")
@@ -22145,6 +25381,131 @@ def approve_property_expense(request, expense_id):
         "property_expense.approved" if approved else "property_expense.rejected",
         "PropertyExpense",
         old_values={"id": expense.pk, "status": old_status},
+        new_values=_property_expense_payload(expense),
+    )
+    return JsonResponse({"expense": _property_expense_payload(expense)})
+
+
+@require_POST
+def attach_property_expense_receipt(request, expense_id):
+    error = _property_expense_access_error(request)
+    if error:
+        return error
+    expense = _accessible_property_expenses(request.user).filter(pk=expense_id).first()
+    if expense is None:
+        return _problem(404, "Expense not found", "The property expense is unavailable.", "expense-not-found")
+    if expense.status not in {PropertyExpense.STATUS_SUBMITTED, PropertyExpense.STATUS_APPROVED}:
+        return _problem(409, "Receipt unavailable", "Receipts cannot be changed after an expense has been paid or rejected.", "expense-receipt-locked")
+    if expense.receipt_storage_key:
+        return _problem(409, "Receipt already attached", "The expense already has receipt evidence.", "expense-receipt-exists")
+    upload = request.FILES.get("receipt")
+    details, error_message = _tenant_document_file_details(upload)
+    if error_message:
+        return _problem(400, "Invalid receipt", error_message, "invalid-expense-receipt")
+    content_type, extension = details
+    storage_key = f"property-expenses/{expense.pk}/receipts/{uuid.uuid4().hex}.{extension}"
+    upload.seek(0)
+    try:
+        upload_private_object(storage_key, upload, content_type)
+        expense.receipt_storage_key = storage_key
+        expense.save(update_fields=["receipt_storage_key", "updated_at"])
+    except (BotoCoreError, ClientError, ImproperlyConfigured, OSError):
+        try:
+            delete_private_object(storage_key)
+        except (BotoCoreError, ClientError, ImproperlyConfigured, OSError):
+            logger.exception("Could not remove incomplete property expense receipt %s.", storage_key)
+        logger.exception("Property expense receipt upload failed.")
+        return _problem(
+            503,
+            "Receipt storage unavailable",
+            "The receipt could not be stored. Please try again later.",
+            "expense-receipt-storage-unavailable",
+        )
+    except DatabaseError:
+        try:
+            delete_private_object(storage_key)
+        except (BotoCoreError, ClientError, ImproperlyConfigured, OSError):
+            logger.exception("Could not remove incomplete property expense receipt %s.", storage_key)
+        logger.exception("Could not save property expense receipt metadata.")
+        return _problem(
+            503,
+            "Receipt could not be saved",
+            "The receipt record could not be saved. Please try again later.",
+            "expense-receipt-save-failed",
+        )
+    record_audit_event(
+        request,
+        "property_expense.receipt_attached",
+        "PropertyExpense",
+        new_values={"id": expense.pk, "receipt_available": True},
+    )
+    return JsonResponse({"expense": _property_expense_payload(expense)})
+
+
+@require_GET
+def get_property_expense_receipt(request, expense_id):
+    error = _property_expense_access_error(request)
+    if error:
+        return error
+    expense = _accessible_property_expenses(request.user).filter(pk=expense_id).first()
+    if expense is None:
+        return _problem(404, "Expense not found", "The property expense is unavailable.", "expense-not-found")
+    if not expense.receipt_storage_key:
+        return _problem(404, "Receipt not found", "No receipt is attached to this expense.", "expense-receipt-not-found")
+    extension = expense.receipt_storage_key.rsplit(".", 1)[-1].lower()
+    content_type = {
+        "pdf": "application/pdf",
+        "jpg": "image/jpeg",
+        "png": "image/png",
+        "webp": "image/webp",
+    }.get(extension, "application/octet-stream")
+    try:
+        receipt_content = read_private_object(expense.receipt_storage_key)
+    except (BotoCoreError, ClientError, ImproperlyConfigured, OSError):
+        logger.exception("Property expense receipt retrieval failed.")
+        return _problem(
+            503,
+            "Receipt storage unavailable",
+            "The receipt could not be retrieved. Please try again later.",
+            "expense-receipt-storage-unavailable",
+        )
+    response = HttpResponse(receipt_content, content_type=content_type)
+    response["Content-Disposition"] = f'inline; filename="expense-{expense.pk}-receipt.{extension}"'
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
+@require_POST
+def pay_property_expense(request, expense_id):
+    if not request.user.is_authenticated:
+        return _problem(401, "Authentication required", "Sign in first.", "authentication-required")
+    if not (
+        request.user.is_superuser
+        or _has_role(request.user, SUPER_ADMIN_ROLE)
+        or _has_role(request.user, "Accountant")
+    ):
+        return _problem(403, "Permission denied", "Accountant or Director access is required.", "expense-payment-denied")
+    expense = _accessible_property_expenses(request.user).filter(pk=expense_id).first()
+    if expense is None:
+        return _problem(404, "Expense not found", "The property expense is unavailable.", "expense-not-found")
+    body = _json_body(request)
+    if body is None:
+        return _problem(400, "Invalid request", "A JSON object is required.", "invalid-request")
+    payment_reference = body.get("payment_reference")
+    if not isinstance(payment_reference, str) or not payment_reference.strip():
+        return _problem(400, "Invalid payment", "A payment_reference is required.", "invalid-expense-payment")
+    try:
+        expense = record_property_expense_payment(
+            expense=expense,
+            paid_by=request.user,
+            payment_reference=payment_reference,
+        )
+    except ValidationError as exc:
+        return _problem(400, "Invalid payment", str(exc), "invalid-expense-payment")
+    record_audit_event(
+        request,
+        "property_expense.paid",
+        "PropertyExpense",
         new_values=_property_expense_payload(expense),
     )
     return JsonResponse({"expense": _property_expense_payload(expense)})
@@ -22973,6 +26334,74 @@ def tenant_move_out_inspection_photo(request, settlement_id, photo_index):
 
 
 @require_GET
+@require_GET
+def accountant_move_in_payment_receipt_pdf(request, payment_id):
+    error = _property_access_error(request)
+    if error:
+        return error
+    if not _has_landlord_management_access(request.user):
+        return _problem(
+            403,
+            "Permission denied",
+            "Accountant or property-management access is required.",
+            "accountant-receipt-access-denied",
+        )
+    properties = _accessible_properties(request.user)
+    allocation = (
+        PaymentAllocation.objects.filter(
+            payment_id=payment_id,
+            invoice__tenancy__unit__property__in=properties,
+            invoice__lines__metadata__move_in_charge_id__isnull=False,
+        )
+        .select_related(
+            "payment__tenant",
+            "invoice__tenancy__tenant",
+            "invoice__tenancy__unit__property__branch",
+        )
+        .order_by("id")
+        .first()
+    )
+    if allocation is None or allocation.payment.instrument_status in {
+        Payment.INSTRUMENT_PENDING,
+        Payment.INSTRUMENT_BOUNCED,
+    }:
+        return _problem(
+            404,
+            "Receipt not found",
+            "A confirmed move-in receipt is not available in your branch scope.",
+            "receipt-not-found",
+        )
+    receipt = Receipt.objects.filter(payment_id=payment_id).first()
+    if receipt is None:
+        return _problem(
+            404,
+            "Receipt not found",
+            "A receipt has not been issued for this payment.",
+            "receipt-not-found",
+        )
+    response = HttpResponse(
+        _payment_receipt_pdf(
+            allocation.invoice.tenancy,
+            allocation.invoice,
+            allocation.payment,
+            receipt,
+            is_move_in=True,
+        ),
+        content_type="application/pdf",
+    )
+    filename = re.sub(r"[^A-Za-z0-9._-]", "-", receipt.number)
+    response["Content-Disposition"] = f'attachment; filename="{filename}.pdf"'
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    record_audit_event(
+        request,
+        "accountant_move_in_receipt.downloaded",
+        "Receipt",
+        new_values={"receipt_id": receipt.pk, "payment_id": payment_id},
+    )
+    return response
+
+
 def tenant_payment_receipt_pdf(request, payment_id):
     tenant, error = _move_out_tenant(request)
     if error:

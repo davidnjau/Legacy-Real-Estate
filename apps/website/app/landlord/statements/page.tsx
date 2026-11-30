@@ -48,8 +48,10 @@ type Statement = {
   landlord: { id: number; name: string };
   period_start: string;
   period_end: string;
+  branch_id: number | null;
   property_id: number | null;
-  property_options: { id: number; name: string }[];
+  branch_options: { id: number; name: string }[];
+  property_options: { id: number; name: string; branch_id: number }[];
   commission_basis: string;
   commission_status: 'configured' | 'not_configured' | 'not_allocated';
   tax_status: 'configured' | 'not_configured' | 'not_applicable';
@@ -79,6 +81,7 @@ type Statement = {
     status: string;
     payout_reference: string | null;
     payout_date: string | null;
+    mri_filing_mode: 'withheld' | 'self_filed' | null;
   }[];
 };
 
@@ -118,14 +121,20 @@ function money(value: string | null) {
 
 export default function LandlordStatementsPage() {
   const [month, setMonth] = useState(initialMonth);
+  const [branchId, setBranchId] = useState('');
   const [propertyId, setPropertyId] = useState('');
   const [annualYear, setAnnualYear] = useState(String(new Date().getFullYear()));
   const [statement, setStatement] = useState<Statement | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [remittanceStatus, setRemittanceStatus] = useState('all');
+  const [printing, setPrinting] = useState(false);
 
-  const loadStatement = async (selectedMonth: string, selectedPropertyId: string) => {
+  const loadStatement = async (
+    selectedMonth: string,
+    selectedBranchId: string,
+    selectedPropertyId: string,
+  ) => {
     setLoading(true);
     setError('');
     try {
@@ -133,6 +142,7 @@ export default function LandlordStatementsPage() {
         throw new Error('Choose a valid month.');
       }
       const query = new URLSearchParams(monthRange(selectedMonth));
+      if (selectedBranchId) query.set('branch_id', selectedBranchId);
       if (selectedPropertyId) query.set('property_id', selectedPropertyId);
       const response = await fetch(`/api/landlord/statements?${query}`, {
         cache: 'no-store',
@@ -144,14 +154,19 @@ export default function LandlordStatementsPage() {
       if (
         !payload.summary ||
         !Array.isArray(payload.properties) ||
-        !Array.isArray(payload.property_options) ||
         !Array.isArray(payload.trust_deposits) ||
-        !Array.isArray(payload.remittances) ||
-        !Array.isArray(payload.maintenance_cost_allocations)
+        !Array.isArray(payload.remittances)
       ) {
         throw new Error('The statement response was incomplete.');
       }
-      setStatement(payload);
+      setStatement({
+        ...payload,
+        branch_options: Array.isArray(payload.branch_options) ? payload.branch_options : [],
+        property_options: Array.isArray(payload.property_options) ? payload.property_options : [],
+        maintenance_cost_allocations: Array.isArray(payload.maintenance_cost_allocations)
+          ? payload.maintenance_cost_allocations
+          : [],
+      });
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Unable to load the statement.');
     } finally {
@@ -160,12 +175,12 @@ export default function LandlordStatementsPage() {
   };
 
   useEffect(() => {
-    void loadStatement(month, propertyId);
+    void loadStatement(month, branchId, propertyId);
   }, []);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void loadStatement(month, propertyId);
+    void loadStatement(month, branchId, propertyId);
   };
 
   const exportUrl = statement ? (() => {
@@ -174,6 +189,7 @@ export default function LandlordStatementsPage() {
       to: statement.period_end,
       format: 'csv',
     });
+    if (statement.branch_id !== null) query.set('branch_id', String(statement.branch_id));
     if (statement.property_id !== null) query.set('property_id', String(statement.property_id));
     return `/api/landlord/statements?${query}`;
   })() : undefined;
@@ -183,6 +199,7 @@ export default function LandlordStatementsPage() {
       year: annualYear,
       format: 'csv',
     });
+    if (branchId) query.set('branch_id', branchId);
     if (propertyId) query.set('property_id', propertyId);
     return `/api/landlord/statements?${query}`;
   })();
@@ -205,15 +222,36 @@ export default function LandlordStatementsPage() {
     [remittanceStatus, statement?.remittances],
   );
   const remittanceRows = usePortalPagination(filteredRemittances, 10);
+  const printStatement = () => {
+    setPrinting(true);
+    window.setTimeout(() => {
+      window.print();
+      setPrinting(false);
+    }, 0);
+  };
 
   return (
     <div className="space-y-6">
-      <PortalSectionBanner
-        eyebrow="Portfolio finances"
-        title="Statements & remittances"
-        description="Review billed rent, collections, arrears, trust deposits, expenses, taxes, and recorded payout status."
-      />
-      <header className="flex flex-wrap items-start justify-between gap-4">
+      <div className="print:hidden">
+        <PortalSectionBanner
+          eyebrow="Portfolio finances"
+          title="Statements & remittances"
+          description="Review billed rent, collections, arrears, trust deposits, expenses, taxes, and recorded payout status."
+        />
+      </div>
+      {statement && (
+        <header className="hidden border-b border-slate-300 pb-4 print:block">
+          <h1 className="text-2xl font-bold text-slate-900">Landlord Statement</h1>
+          <p className="mt-1 text-sm text-slate-700">
+            {statement.landlord.name} · {statement.period_start} to {statement.period_end}
+          </p>
+          <p className="text-xs text-slate-500">
+            {branchId ? `Branch ${statement.branch_options.find((branch) => String(branch.id) === branchId)?.name ?? ''}` : 'All branches'}
+            {propertyId ? ` · ${statement.property_options.find((property) => String(property.id) === propertyId)?.name ?? ''}` : ''}
+          </p>
+        </header>
+      )}
+      <header className="flex flex-wrap items-start justify-between gap-4 print:hidden">
         <div className="flex flex-wrap gap-2 print:hidden">
           {exportUrl && (
             <a
@@ -225,12 +263,17 @@ export default function LandlordStatementsPage() {
           )}
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={printStatement}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
           >
             <Printer size={16} aria-hidden="true" /> Print / Save PDF
           </button>
         </div>
+        <p className="max-w-2xl text-xs leading-relaxed text-slate-500 print:hidden">
+          Export statement downloads a structured CSV for the selected period and filters. Print / Save PDF opens
+          the browser print dialog and includes all rows; choose “Save as PDF” there. The itemized remittance PDF
+          is a separate download on an approved remittance record.
+        </p>
       </header>
 
       <form
@@ -248,6 +291,22 @@ export default function LandlordStatementsPage() {
           />
         </label>
         <label className="grid gap-1 text-sm font-medium text-slate-700">
+          Branch
+          <select
+            value={branchId}
+            onChange={(event) => {
+              setBranchId(event.target.value);
+              setPropertyId('');
+            }}
+            className="min-w-44 rounded-lg border border-slate-300 bg-white px-3 py-2"
+          >
+            <option value="">All branches</option>
+            {(statement?.branch_options ?? []).map((branch) => (
+              <option key={branch.id} value={branch.id}>{branch.name}</option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1 text-sm font-medium text-slate-700">
           Property
           <select
             value={propertyId}
@@ -255,9 +314,11 @@ export default function LandlordStatementsPage() {
             className="min-w-52 rounded-lg border border-slate-300 bg-white px-3 py-2"
           >
             <option value="">All properties</option>
-            {(statement?.property_options ?? []).map((property) => (
-              <option key={property.id} value={property.id}>{property.name}</option>
-            ))}
+            {(statement?.property_options ?? [])
+              .filter((property) => !branchId || String(property.branch_id) === branchId)
+              .map((property) => (
+                <option key={property.id} value={property.id}>{property.name}</option>
+              ))}
           </select>
         </label>
         <button
@@ -294,7 +355,9 @@ export default function LandlordStatementsPage() {
           <Download size={16} aria-hidden="true" /> Export annual MRI CSV
         </a>
         <p className="text-xs text-slate-500">
-          Annual tax values follow the approved MRI settings on the management agreement.
+          Uses the latest approved, paid, or no-payout remittance snapshot per period, showing rent collected,
+          MRI assessed, MRI withheld by the agency, and filing mode. It is not proof of KRA payment; self-filed
+          MRI remains the landlord’s responsibility.
         </p>
       </div>
 
@@ -328,7 +391,7 @@ export default function LandlordStatementsPage() {
             </div>
           )}
 
-          <div className="flex items-center gap-2 text-sm text-slate-600">
+          <div className="flex items-center gap-2 text-sm text-slate-600 print:hidden">
             <FileText size={17} aria-hidden="true" />
             <span>
               {statement.landlord.name} · {statement.period_start} to {statement.period_end}
@@ -384,14 +447,14 @@ export default function LandlordStatementsPage() {
             </p>
           </section>
 
-          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:overflow-visible print:shadow-none">
             <div className="border-b border-slate-200 bg-slate-50 p-5">
               <h2 className="text-lg font-bold text-slate-900">Property breakdown</h2>
             </div>
             {statement.properties.length === 0 ? (
               <p className="p-6 text-sm text-slate-500">No properties are linked to this landlord account.</p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto print:overflow-visible">
                 <table className="min-w-full divide-y divide-slate-200 text-sm">
                   <thead className="bg-white text-left text-xs uppercase tracking-wide text-slate-500">
                     <tr>
@@ -404,7 +467,7 @@ export default function LandlordStatementsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {propertyRows.pageRecords.map((property) => (
+                    {(printing ? statement.properties : propertyRows.pageRecords).map((property) => (
                       <tr key={property.property_id}>
                         <th scope="row" className="px-5 py-4 text-left font-semibold text-slate-900">
                           {property.property}
@@ -420,17 +483,19 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
-            <PortalPagination
-              page={propertyRows.page}
-              pageCount={propertyRows.pageCount}
-              pageSize={propertyRows.pageSize}
-              total={statement.properties.length}
-              onPageChange={propertyRows.setPage}
-              onPageSizeChange={propertyRows.setPageSize}
-            />
+            <div className="print:hidden">
+              <PortalPagination
+                page={propertyRows.page}
+                pageCount={propertyRows.pageCount}
+                pageSize={propertyRows.pageSize}
+                total={statement.properties.length}
+                onPageChange={propertyRows.setPage}
+                onPageSizeChange={propertyRows.setPageSize}
+              />
+            </div>
           </section>
 
-          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:overflow-visible print:shadow-none">
             <div className="border-b border-slate-200 bg-slate-50 p-5">
               <h2 className="text-lg font-bold text-slate-900">Landlord maintenance allocations</h2>
               <p className="mt-1 text-xs text-slate-500">
@@ -440,7 +505,7 @@ export default function LandlordStatementsPage() {
             {statement.maintenance_cost_allocations.length === 0 ? (
               <p className="p-6 text-sm text-slate-500">No landlord maintenance costs were allocated in this period.</p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto print:overflow-visible">
                 <table className="min-w-full divide-y divide-slate-200 text-sm">
                   <thead className="bg-white text-left text-xs uppercase tracking-wide text-slate-500">
                     <tr>
@@ -453,7 +518,7 @@ export default function LandlordStatementsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {maintenanceRows.pageRecords.map((allocation) => (
+                    {(printing ? statement.maintenance_cost_allocations : maintenanceRows.pageRecords).map((allocation) => (
                       <tr key={allocation.id}>
                         <th scope="row" className="px-5 py-4 text-left font-semibold text-slate-900">
                           {allocation.property}
@@ -479,17 +544,19 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
-            <PortalPagination
-              page={maintenanceRows.page}
-              pageCount={maintenanceRows.pageCount}
-              pageSize={maintenanceRows.pageSize}
-              total={statement.maintenance_cost_allocations.length}
-              onPageChange={maintenanceRows.setPage}
-              onPageSizeChange={maintenanceRows.setPageSize}
-            />
+            <div className="print:hidden">
+              <PortalPagination
+                page={maintenanceRows.page}
+                pageCount={maintenanceRows.pageCount}
+                pageSize={maintenanceRows.pageSize}
+                total={statement.maintenance_cost_allocations.length}
+                onPageChange={maintenanceRows.setPage}
+                onPageSizeChange={maintenanceRows.setPageSize}
+              />
+            </div>
           </section>
 
-          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:overflow-visible print:shadow-none">
             <div className="border-b border-slate-200 bg-slate-50 p-5">
               <h2 className="text-lg font-bold text-slate-900">Trust deposit balances</h2>
               <p className="mt-1 text-xs text-slate-500">
@@ -499,7 +566,7 @@ export default function LandlordStatementsPage() {
             {statement.trust_deposits.length === 0 ? (
               <p className="p-6 text-sm text-slate-500">No deposit accounts are recorded for this selection.</p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto print:overflow-visible">
                 <table className="min-w-full divide-y divide-slate-200 text-sm">
                   <thead className="bg-white text-left text-xs uppercase tracking-wide text-slate-500">
                     <tr>
@@ -512,7 +579,7 @@ export default function LandlordStatementsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {trustDepositRows.pageRecords.map((deposit) => (
+                    {(printing ? statement.trust_deposits : trustDepositRows.pageRecords).map((deposit) => (
                       <tr key={deposit.id}>
                         <th scope="row" className="px-5 py-4 text-left font-semibold text-slate-900">
                           {deposit.property} · {deposit.unit_code}
@@ -538,23 +605,26 @@ export default function LandlordStatementsPage() {
                 </table>
               </div>
             )}
-            <PortalPagination
-              page={trustDepositRows.page}
-              pageCount={trustDepositRows.pageCount}
-              pageSize={trustDepositRows.pageSize}
-              total={statement.trust_deposits.length}
-              onPageChange={trustDepositRows.setPage}
-              onPageSizeChange={trustDepositRows.setPageSize}
-            />
+            <div className="print:hidden">
+              <PortalPagination
+                page={trustDepositRows.page}
+                pageCount={trustDepositRows.pageCount}
+                pageSize={trustDepositRows.pageSize}
+                total={statement.trust_deposits.length}
+                onPageChange={trustDepositRows.setPage}
+                onPageSizeChange={trustDepositRows.setPageSize}
+              />
+            </div>
           </section>
 
-          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:overflow-visible print:shadow-none">
             <div className="border-b border-slate-200 bg-slate-50 p-5">
               <h2 className="text-lg font-bold text-slate-900">Remittance records</h2>
               <p className="mt-1 text-xs text-slate-500">
                 Latest revision for each overlapping remittance period. Remittances are portfolio-wide, even when a property filter is selected.
+                Approved, paid, and no-payout records provide the separate itemized remittance PDF download.
               </p>
-              <label className="mt-3 grid max-w-xs gap-1 text-xs font-medium text-slate-600">
+              <label className="mt-3 grid max-w-xs gap-1 text-xs font-medium text-slate-600 print:hidden">
                 Status
                 <select value={remittanceStatus} onChange={(event) => setRemittanceStatus(event.target.value)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
                   <option value="all">All statuses</option>
@@ -567,7 +637,7 @@ export default function LandlordStatementsPage() {
             {filteredRemittances.length === 0 ? (
               <p className="p-6 text-sm text-slate-500">No remittances have been prepared for this period.</p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto print:overflow-visible">
                 <table className="min-w-full divide-y divide-slate-200 text-sm">
                   <thead className="bg-white text-left text-xs uppercase tracking-wide text-slate-500">
                     <tr>
@@ -576,10 +646,12 @@ export default function LandlordStatementsPage() {
                       <th scope="col" className="px-5 py-3">Payout</th>
                       <th scope="col" className="px-5 py-3">Status</th>
                       <th scope="col" className="px-5 py-3">Reference / date</th>
+                      <th scope="col" className="px-5 py-3">MRI treatment</th>
+                      <th scope="col" className="px-5 py-3">Statement</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {remittanceRows.pageRecords.map((remittance) => (
+                    {(printing ? statement.remittances : remittanceRows.pageRecords).map((remittance) => (
                       <tr key={remittance.id}>
                         <td className="whitespace-nowrap px-5 py-4">
                           {remittance.period_start} to {remittance.period_end}
@@ -595,20 +667,42 @@ export default function LandlordStatementsPage() {
                             <span className="block text-xs text-slate-500">{remittance.payout_date}</span>
                           )}
                         </td>
+                        <td className="px-5 py-4 text-xs text-slate-600">
+                          {remittance.mri_filing_mode === 'withheld'
+                            ? 'Withheld by agency'
+                            : remittance.mri_filing_mode === 'self_filed'
+                              ? 'Landlord self-files'
+                              : 'Not recorded'}
+                        </td>
+                        <td className="px-5 py-4">
+                          {['approved', 'paid', 'no_payout'].includes(remittance.status) ? (
+                            <a
+                              href={`/api/landlord/statements/remittances/${remittance.id}/pdf`}
+                              className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-indigo-700 hover:text-indigo-900"
+                            >
+                              <Download className="h-4 w-4" aria-hidden="true" />
+                              Download PDF
+                            </a>
+                          ) : (
+                            <span className="text-xs text-slate-400">Available after approval</span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             )}
-            <PortalPagination
-              page={remittanceRows.page}
-              pageCount={remittanceRows.pageCount}
-              pageSize={remittanceRows.pageSize}
-              total={filteredRemittances.length}
-              onPageChange={remittanceRows.setPage}
-              onPageSizeChange={remittanceRows.setPageSize}
-            />
+            <div className="print:hidden">
+              <PortalPagination
+                page={remittanceRows.page}
+                pageCount={remittanceRows.pageCount}
+                pageSize={remittanceRows.pageSize}
+                total={filteredRemittances.length}
+                onPageChange={remittanceRows.setPage}
+                onPageSizeChange={remittanceRows.setPageSize}
+              />
+            </div>
           </section>
         </>
       )}

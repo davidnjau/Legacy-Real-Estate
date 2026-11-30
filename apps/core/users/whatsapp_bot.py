@@ -1298,6 +1298,7 @@ def _send_payment_receipt_email(tenant, reference, amount):
 
 
 def _complete_rent_payment(stk_request, receipt_number, paid_amount):
+    from users.financial_payments import post_tenant_payment_accounting
     from users.sms import (
         dispatch_next_sms_delivery,
         queue_template_sms,
@@ -1346,6 +1347,7 @@ def _complete_rent_payment(stk_request, receipt_number, paid_amount):
                 amount=new_credit,
                 remaining_amount=new_credit,
             )
+        post_tenant_payment_accounting(payment)
         stk_request.status = RentStkRequest.STATUS_SUCCEEDED
         stk_request.result_code = "0"
         stk_request.payment = payment

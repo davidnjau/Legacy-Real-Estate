@@ -22,6 +22,17 @@ type LandlordAccount = {
   name: string;
   email: string;
   phone: string;
+  kra_pin: string | null;
+  kra_pin_on_file: boolean;
+  payout_destination_on_file: boolean;
+  payout_destination_verified: boolean;
+  payout_method: 'bank_eft' | 'mpesa_b2c' | null;
+  payout_destination: {
+    bank_name: string | null;
+    account_name: string | null;
+    account_number_last4: string | null;
+    phone_last4: string | null;
+  } | null;
   branch: Branch;
   account_status: 'not_invited' | 'pending_activation' | 'active';
 };
@@ -29,6 +40,16 @@ type LandlordResponse = {
   landlords: LandlordAccount[];
   branches: Branch[];
   properties?: PropertyOption[];
+  default_commission_rate?: string;
+};
+
+type PayoutDraft = {
+  method: 'bank_eft' | 'mpesa_b2c';
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  phone: string;
+  verified: boolean;
 };
 
 const STATUS_LABELS: Record<LandlordAccount['account_status'], string> = {
@@ -59,10 +80,19 @@ export default function LandlordOnboardingPage() {
   const [phone, setPhone] = useState('');
   const [identity, setIdentity] = useState('');
   const [kraPin, setKraPin] = useState('');
+  const [payoutMethod, setPayoutMethod] = useState<'bank_eft' | 'mpesa_b2c'>('bank_eft');
+  const [bankName, setBankName] = useState('');
+  const [accountName, setAccountName] = useState('');
+  const [accountNumber, setAccountNumber] = useState('');
+  const [payoutPhone, setPayoutPhone] = useState('');
+  const [payoutVerified, setPayoutVerified] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [busyLandlordId, setBusyLandlordId] = useState<number | null>(null);
+  const [busyTaxLandlordId, setBusyTaxLandlordId] = useState<number | null>(null);
+  const [kraPinDrafts, setKraPinDrafts] = useState<Record<number, string>>({});
+  const [payoutDrafts, setPayoutDrafts] = useState<Record<number, PayoutDraft>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -143,6 +173,19 @@ export default function LandlordOnboardingPage() {
           phone,
           id_or_registration_number: identity,
           kra_pin: kraPin,
+          payout_details: payoutMethod === 'bank_eft'
+            ? {
+              method: payoutMethod,
+              bank_name: bankName,
+              account_name: accountName,
+              account_number: accountNumber,
+              verified: payoutVerified,
+            }
+            : {
+              method: payoutMethod,
+              phone: payoutPhone,
+              verified: payoutVerified,
+            },
         }),
       });
       const payload = await response.json();
@@ -155,6 +198,11 @@ export default function LandlordOnboardingPage() {
       setPhone('');
       setIdentity('');
       setKraPin('');
+      setBankName('');
+      setAccountName('');
+      setAccountNumber('');
+      setPayoutPhone('');
+      setPayoutVerified(false);
       setSelectedAccountId(null);
       setPropertyId('');
       const deliveryUpdates = [
@@ -206,6 +254,99 @@ export default function LandlordOnboardingPage() {
       setError(cause instanceof Error ? cause.message : 'Unable to send the activation SMS.');
     } finally {
       setBusyLandlordId(null);
+    }
+  }
+
+  async function saveKraPin(landlord: LandlordAccount, clear = false) {
+    setError('');
+    setNotice('');
+    if (!clear && !(kraPinDrafts[landlord.id] ?? '').trim()) {
+      setError('Enter the landlord KRA PIN before saving.');
+      return;
+    }
+    setBusyTaxLandlordId(landlord.id);
+    try {
+      const csrfToken = await getCsrfToken();
+      const response = await fetch('/api/property-officer/landlords', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+        body: JSON.stringify({
+          landlord_id: landlord.id,
+          kra_pin: clear ? '' : kraPinDrafts[landlord.id] ?? '',
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(responseError(payload, 'Unable to save landlord tax details.'));
+      setAccounts((current) => current.map((account) => account.id === landlord.id
+        ? {
+          ...account,
+          kra_pin: payload.landlord?.kra_pin ?? null,
+          kra_pin_on_file: Boolean(payload.landlord?.kra_pin_on_file),
+        }
+        : account));
+      setKraPinDrafts((current) => ({ ...current, [landlord.id]: '' }));
+      setNotice(`KRA PIN ${payload.landlord?.kra_pin_on_file ? 'saved' : 'cleared'} for ${landlord.name}.`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to save landlord tax details.');
+    } finally {
+      setBusyTaxLandlordId(null);
+    }
+  }
+
+  async function savePayoutDestination(landlord: LandlordAccount, draft: PayoutDraft) {
+    setError('');
+    setNotice('');
+    const destinationIncomplete = draft.method === 'bank_eft'
+      ? !draft.bankName.trim() || !draft.accountName.trim() || !draft.accountNumber.trim()
+      : !draft.phone.trim();
+    if (destinationIncomplete || !draft.verified) {
+      setError('Complete the payout details and confirm that the destination was verified with the landlord.');
+      return;
+    }
+    setBusyTaxLandlordId(landlord.id);
+    try {
+      const csrfToken = await getCsrfToken();
+      const payoutDetails = draft.method === 'bank_eft'
+        ? {
+          method: draft.method,
+          bank_name: draft.bankName,
+          account_name: draft.accountName,
+          account_number: draft.accountNumber,
+          verified: true,
+        }
+        : { method: draft.method, phone: draft.phone, verified: true };
+      const response = await fetch('/api/property-officer/landlords', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+        body: JSON.stringify({
+          landlord_id: landlord.id,
+          kra_pin: kraPinDrafts[landlord.id] ?? landlord.kra_pin ?? '',
+          payout_details: payoutDetails,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(responseError(payload, 'Unable to save landlord payout details.'));
+      setAccounts((current) => current.map((account) => account.id === landlord.id
+        ? {
+          ...account,
+          kra_pin: payload.landlord?.kra_pin ?? account.kra_pin,
+          kra_pin_on_file: Boolean(payload.landlord?.kra_pin_on_file),
+          payout_destination_on_file: Boolean(payload.landlord?.payout_destination_on_file),
+          payout_destination_verified: Boolean(payload.landlord?.payout_destination_verified),
+          payout_method: payload.landlord?.payout_method ?? null,
+          payout_destination: payload.landlord?.payout_destination ?? null,
+        }
+        : account));
+      setPayoutDrafts((current) => {
+        const next = { ...current };
+        delete next[landlord.id];
+        return next;
+      });
+      setNotice(`Verified payout destination saved for ${landlord.name}.`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to save landlord payout details.');
+    } finally {
+      setBusyTaxLandlordId(null);
     }
   }
 
@@ -300,10 +441,48 @@ export default function LandlordOnboardingPage() {
             <input required value={identity} onChange={(event) => setIdentity(event.target.value)}
               className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5" />
           </label>
-          <label className="block text-sm font-semibold">KRA PIN <span className="font-normal text-slate-500">optional</span>
-            <input value={kraPin} onChange={(event) => setKraPin(event.target.value)}
+          <label className="block text-sm font-semibold">Landlord KRA PIN
+            <input required maxLength={20} value={kraPin} onChange={(event) => setKraPin(event.target.value)}
               className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5" />
           </label>
+          <section className="space-y-3 rounded-xl border border-slate-200 p-4" aria-label="Verified landlord payout destination">
+            <div>
+              <h3 className="text-sm font-bold">Payout destination</h3>
+              <p className="mt-1 text-xs font-normal text-slate-500">Enter the landlord's verified destination for remittances.</p>
+            </div>
+            <label className="block text-sm font-semibold">Payout method
+              <select required value={payoutMethod} onChange={(event) => setPayoutMethod(event.target.value as typeof payoutMethod)}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5">
+                <option value="bank_eft">Bank EFT</option>
+                <option value="mpesa_b2c">M-Pesa B2C</option>
+              </select>
+            </label>
+            {payoutMethod === 'bank_eft' ? (
+              <>
+                <label className="block text-sm font-semibold">Bank name
+                  <input required maxLength={120} value={bankName} onChange={(event) => setBankName(event.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5" />
+                </label>
+                <label className="block text-sm font-semibold">Account name
+                  <input required maxLength={120} value={accountName} onChange={(event) => setAccountName(event.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5" />
+                </label>
+                <label className="block text-sm font-semibold">Account number
+                  <input required maxLength={64} value={accountNumber} onChange={(event) => setAccountNumber(event.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5" />
+                </label>
+              </>
+            ) : (
+              <label className="block text-sm font-semibold">M-Pesa B2C phone
+                <input required type="tel" value={payoutPhone} onChange={(event) => setPayoutPhone(event.target.value)}
+                  placeholder="07XX XXX XXX" className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5" />
+              </label>
+            )}
+            <label className="flex items-start gap-2 text-sm font-medium text-slate-700">
+              <input required type="checkbox" checked={payoutVerified} onChange={(event) => setPayoutVerified(event.target.checked)} className="mt-1" />
+              <span>I have verified this payout destination with the landlord.</span>
+            </label>
+          </section>
           <button type="submit" disabled={saving || !branches.length}
             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 py-3 font-bold text-white hover:bg-emerald-900 disabled:opacity-50">
             <Mail size={17} /> {saving ? 'Creating account…' : 'Create account & send activation'}
@@ -351,13 +530,13 @@ export default function LandlordOnboardingPage() {
             </label>
           </div>
           <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[690px] text-left text-sm">
+            <table className="w-full min-w-[820px] text-left text-sm">
               <thead className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500">
-                <tr><th className="px-3 py-3 font-semibold">Landlord</th><th className="px-3 py-3 font-semibold">Branch</th><th className="px-3 py-3 font-semibold">Portal access</th><th className="px-3 py-3 text-right font-semibold">Action</th></tr>
+                <tr><th className="px-3 py-3 font-semibold">Landlord</th><th className="px-3 py-3 font-semibold">Branch</th><th className="px-3 py-3 font-semibold">Tax details</th><th className="px-3 py-3 font-semibold">Portal access</th><th className="px-3 py-3 text-right font-semibold">Action</th></tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading ? (
-                  <tr><td colSpan={4} className="p-4"><PortalLoading label="Loading landlord accounts…" rows={3} /></td></tr>
+                  <tr><td colSpan={5} className="p-4"><PortalLoading label="Loading landlord accounts…" rows={3} /></td></tr>
                 ) : accountPagination.pageRecords.map((account) => (
                   <tr key={account.id} className="align-top">
                     <td className="px-3 py-4">
@@ -365,6 +544,102 @@ export default function LandlordOnboardingPage() {
                       <p className="mt-1 text-xs text-slate-500">{account.email} · {account.phone}</p>
                     </td>
                     <td className="px-3 py-4 text-slate-600">{account.branch.name}</td>
+                    <td className="px-3 py-4">
+                      <p className="mb-1 text-xs text-slate-500">
+                        {account.kra_pin_on_file ? 'KRA PIN on file' : 'No KRA PIN on file'}
+                        {' · '}
+                        {account.payout_destination_verified ? `Verified ${account.payout_method === 'bank_eft' ? 'Bank EFT' : 'M-Pesa B2C'} destination` : 'No verified payout destination'}
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <input
+                          aria-label={`KRA PIN for ${account.name}`}
+                          value={kraPinDrafts[account.id] ?? ''}
+                          onChange={(event) => setKraPinDrafts((current) => ({ ...current, [account.id]: event.target.value }))}
+                          maxLength={20}
+                          placeholder="Enter KRA PIN"
+                          className="w-36 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void saveKraPin(account)}
+                          disabled={busyTaxLandlordId === account.id || !(kraPinDrafts[account.id] ?? '').trim()}
+                          className="rounded-lg border border-emerald-800 px-2 py-1.5 text-xs font-bold text-emerald-900 disabled:opacity-50"
+                        >
+                          {busyTaxLandlordId === account.id ? 'Saving…' : 'Save'}
+                        </button>
+                        {account.kra_pin_on_file && (
+                          <button
+                            type="button"
+                            onClick={() => void saveKraPin(account, true)}
+                            disabled={busyTaxLandlordId === account.id}
+                            className="rounded-lg border border-red-300 px-2 py-1.5 text-xs font-bold text-red-800 disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      {!account.payout_destination_verified && (() => {
+                        const draft = payoutDrafts[account.id] ?? {
+                          method: 'bank_eft' as const,
+                          bankName: '',
+                          accountName: '',
+                          accountNumber: '',
+                          phone: '',
+                          verified: false,
+                        };
+                        return (
+                          <div className="mt-3 space-y-2 rounded-lg bg-slate-50 p-2">
+                            <label className="block text-xs font-semibold">Payout method
+                              <select value={draft.method} onChange={(event) => setPayoutDrafts((current) => ({
+                                ...current,
+                                [account.id]: { ...draft, method: event.target.value as PayoutDraft['method'] },
+                              }))} className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5">
+                                <option value="bank_eft">Bank EFT</option>
+                                <option value="mpesa_b2c">M-Pesa B2C</option>
+                              </select>
+                            </label>
+                            {draft.method === 'bank_eft' ? (
+                              <>
+                                <input aria-label={`Bank name for ${account.name}`} placeholder="Bank name" maxLength={120}
+                                  value={draft.bankName} onChange={(event) => setPayoutDrafts((current) => ({
+                                    ...current,
+                                    [account.id]: { ...draft, bankName: event.target.value },
+                                  }))} className="w-full rounded border border-slate-300 px-2 py-1.5 text-xs" />
+                                <input aria-label={`Account name for ${account.name}`} placeholder="Account name" maxLength={120}
+                                  value={draft.accountName} onChange={(event) => setPayoutDrafts((current) => ({
+                                    ...current,
+                                    [account.id]: { ...draft, accountName: event.target.value },
+                                  }))} className="w-full rounded border border-slate-300 px-2 py-1.5 text-xs" />
+                                <input aria-label={`Account number for ${account.name}`} placeholder="Account number" maxLength={64}
+                                  value={draft.accountNumber} onChange={(event) => setPayoutDrafts((current) => ({
+                                    ...current,
+                                    [account.id]: { ...draft, accountNumber: event.target.value },
+                                  }))} className="w-full rounded border border-slate-300 px-2 py-1.5 text-xs" />
+                              </>
+                            ) : (
+                              <input aria-label={`M-Pesa B2C phone for ${account.name}`} placeholder="M-Pesa B2C phone"
+                                value={draft.phone} onChange={(event) => setPayoutDrafts((current) => ({
+                                  ...current,
+                                  [account.id]: { ...draft, phone: event.target.value },
+                                }))} className="w-full rounded border border-slate-300 px-2 py-1.5 text-xs" />
+                            )}
+                            <label className="flex items-start gap-2 text-xs">
+                              <input type="checkbox" checked={draft.verified}
+                                onChange={(event) => setPayoutDrafts((current) => ({
+                                  ...current,
+                                  [account.id]: { ...draft, verified: event.target.checked },
+                                }))} />
+                              <span>Verified with landlord</span>
+                            </label>
+                            <button type="button" onClick={() => void savePayoutDestination(account, draft)}
+                              disabled={busyTaxLandlordId === account.id}
+                              className="rounded border border-emerald-800 px-2 py-1.5 text-xs font-bold text-emerald-900 disabled:opacity-50">
+                              {busyTaxLandlordId === account.id ? 'Saving…' : 'Save payout destination'}
+                            </button>
+                          </div>
+                        );
+                      })()}
+                    </td>
                     <td className="px-3 py-4">
                       <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${account.account_status === 'active' ? 'bg-emerald-100 text-emerald-800' : account.account_status === 'pending_activation' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'}`}>
                         {STATUS_LABELS[account.account_status]}
@@ -381,7 +656,7 @@ export default function LandlordOnboardingPage() {
                   </tr>
                 ))}
                 {!loading && visibleAccounts.length === 0 && (
-                  <tr><td colSpan={4} className="px-3 py-10 text-center text-sm text-slate-500">No landlord records match this filter.</td></tr>
+                  <tr><td colSpan={5} className="px-3 py-10 text-center text-sm text-slate-500">No landlord records match this filter.</td></tr>
                 )}
               </tbody>
             </table>

@@ -122,7 +122,7 @@ one matching `unit_code` row in Tenancies. Vacant units need no tenancy row.
 | Sheet / CSV name | Required columns | Optional columns |
 |---|---|---|
 | `Units` | `unit_code` (or `code`), `unit_type`, `occupancy_status` (or `status`) | `unit_label`, `block_name`, `floor_name`, `floor_level`, `bedrooms`, `effective_from`, `water_meter`, `water_reading_period`, `water_current_reading`, `water_previous_reading` |
-| `Tenancies` | `unit_code`, `tenant_name`, `tenant_phone`, `tenant_email`, `tenancy_start_date` | `tenant_id_number`, `tenant_kra_pin`, `tenant_type`, `company_registration_number`, `contact_person`, `tenancy_end_date`, `tenancy_type`, `due_day`, `base_water_reading`, `opening_arrears`, `arrears_as_of` |
+| `Tenancies` | `unit_code`, `tenant_name`, `tenant_phone`, `tenant_email`, `tenancy_start_date` | `tenant_id_number`, `tenant_kra_pin`, `tenant_type`, `company_registration_number`, `contact_person`, `tenancy_end_date`, `tenancy_type`, `due_day`, `base_water_reading`, `opening_arrears`, `arrears_as_of`, `opening_security_deposit_balance`, `opening_utility_deposit_balance` |
 
 `unit_type` must match a type saved on the selected property. The import uses
 that definition to create the unit's rent charge, fixed recurring utility
@@ -136,10 +136,14 @@ optional `base_water_reading` is kept separately as the move-in baseline.
 
 If `opening_arrears` is greater than zero, `arrears_as_of` is required. The
 import records it as an opening migration invoice/balance; it does not import
-historical payments, invoices, or deposit transactions. Payments made through
-the platform are recorded by the normal payment flow. The security and utility
-deposit definitions set the tenancy's required deposit target, with an opening
-deposit balance of zero unless recorded through the supported deposit workflow.
+historical payments, invoices, or deposit transactions. The optional
+`opening_security_deposit_balance` and `opening_utility_deposit_balance`
+columns record amounts actually held at migration time as opening adjustment
+entries in the deposit ledger. They are separate from the configured deposit
+targets and default to zero when blank; do not also import these same opening
+amounts as deposit receipts. Payments made through the platform are recorded by
+the normal payment flow. The security and utility deposit definitions set the
+tenancy's required deposit target.
 Property Officers can review these balances in the **Migration ledger**
 (`/property-officer/ledger`). It shows only imported opening arrears and reduces
 the outstanding amount by confirmed payment allocations and approved waivers.
@@ -152,8 +156,10 @@ the import transaction commits. Preview performs a transactional dry run and
 sends no messages. Email delivery and SMS queueing are reported separately;
 failed delivery is reported per channel. Re-running the import reissues a fresh
 challenge for an inactive tenant account; active accounts are not re-invited.
-Existing unit/tenancy records are skipped and never overwritten. Invalid rows
-reject the entire batch atomically.
+Existing unit/tenancy details are skipped and never overwritten. Explicit
+opening deposit balances may be applied once to an existing tenancy only while
+its deposit ledger has no non-opening activity; repeated imports do not
+duplicate them. Invalid rows reject the entire batch atomically.
 If the property has default handover inventory, each newly imported tenancy
 receives a legacy handover record with every configured item and quantity
 recorded as issued; properties without defaults create no handover record. A

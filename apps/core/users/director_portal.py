@@ -10,7 +10,6 @@ from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from users.arrears import arrears_for_accessible_invoices
 from users.audit import record_audit_event
 from users.models import (
     AgencyMembership,
@@ -19,16 +18,26 @@ from users.models import (
     ArrearsWaiver,
     AuditLog,
     Branch,
+    ChartOfAccount,
     Invoice,
-    InvoiceWaiverRequest,
     LandlordRemittance,
+    LedgerPot,
     Payment,
     PaymentAllocation,
+    JournalLine,
+    MoveOutRefundInvoice,
     Property,
     PropertyExpense,
+    TaxConfiguration,
+    TaxFiling,
     Tenancy,
     Unit,
     UnitCharge,
+)
+from users.financial_policies import (
+    CPA_K_VERIFICATION_NOTICE,
+    next_month_start,
+    set_tax_configuration,
 )
 from users.roles import SUPER_ADMIN_ROLE
 
@@ -228,15 +237,55 @@ def _month_parameter(request):
     return start, end, None
 
 
+def _financial_period_parameter(request):
+    range_start = request.GET.get("from", "").strip()
+    range_end = request.GET.get("to", "").strip()
+    if not range_start and not range_end:
+        return _month_parameter(request)
+    if not range_start or not range_end:
+        return None, None, _problem(
+            400,
+            "Invalid period",
+            "Both from and to dates are required for a date range.",
+            "invalid-period",
+        )
+    try:
+        start = date.fromisoformat(range_start)
+        end = date.fromisoformat(range_end)
+    except ValueError:
+        return None, None, _problem(
+            400,
+            "Invalid period",
+            "from and to must use YYYY-MM-DD format.",
+            "invalid-period",
+        )
+    if start.isoformat() != range_start or end.isoformat() != range_end or start > end:
+        return None, None, _problem(
+            400,
+            "Invalid period",
+            "The date range must be valid and from must not be after to.",
+            "invalid-period",
+        )
+    if end > timezone.localdate():
+        return None, None, _problem(
+            400,
+            "Invalid period",
+            "Future dates are not available.",
+            "invalid-period",
+        )
+    return start, end, None
+
+
 def _month_invoice_totals(branches, start, end):
     invoices = Invoice.objects.filter(
         branch__in=branches,
         status=Invoice.STATUS_ISSUED,
+        invoice_type=Invoice.TYPE_STANDARD,
         period_start__range=(start, end),
-    )
+    ).exclude(lines__metadata__move_in_charge_id__isnull=False).distinct()
     billed = invoices.aggregate(total=Sum("total"))["total"] or Decimal("0.00")
     allocations = PaymentAllocation.objects.filter(
-        invoice__branch__in=branches,
+        invoice__in=invoices,
         payment__received_at__date__range=(start, end),
     ).exclude(
         payment__instrument_status__in=(
@@ -246,6 +295,41 @@ def _month_invoice_totals(branches, start, end):
     )
     collected = allocations.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
     return billed, collected
+
+
+def _move_out_refund_totals(branches, start, end, property_obj=None):
+    invoices = MoveOutRefundInvoice.objects.filter(
+        settlement__tenancy__unit__property__branch__in=branches,
+        issued_at__date__range=(start, end),
+    ).exclude(status=MoveOutRefundInvoice.STATUS_VOID)
+    paid = MoveOutRefundInvoice.objects.filter(
+        settlement__tenancy__unit__property__branch__in=branches,
+        status=MoveOutRefundInvoice.STATUS_PAID,
+        payout_date__range=(start, end),
+    )
+    if property_obj:
+        invoices = invoices.filter(settlement__tenancy__unit__property=property_obj)
+        paid = paid.filter(settlement__tenancy__unit__property=property_obj)
+    return (
+        invoices.aggregate(total=Sum("refund_amount"))["total"] or Decimal("0.00"),
+        paid.aggregate(total=Sum("refund_amount"))["total"] or Decimal("0.00"),
+    )
+
+
+def _invoice_collections(invoice_ids, start=None, end=None):
+    if not invoice_ids:
+        return Decimal("0.00")
+    allocations = PaymentAllocation.objects.filter(invoice_id__in=invoice_ids).exclude(
+        payment__instrument_status__in=(
+            Payment.INSTRUMENT_PENDING,
+            Payment.INSTRUMENT_BOUNCED,
+        )
+    )
+    if start is not None:
+        allocations = allocations.filter(payment__received_at__date__gte=start)
+    if end is not None:
+        allocations = allocations.filter(payment__received_at__date__lte=end)
+    return allocations.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
 
 
 def _invoice_period_report(invoices):
@@ -277,7 +361,11 @@ def _invoice_period_report(invoices):
         "invoice_count": 0,
         "invoiced": Decimal("0.00"),
         "move_in_invoiced": Decimal("0.00"),
+        "move_in_paid": Decimal("0.00"),
         "monthly_invoiced": Decimal("0.00"),
+        "monthly_paid": Decimal("0.00"),
+        "monthly_waived": Decimal("0.00"),
+        "monthly_balance": Decimal("0.00"),
         "other_invoiced": Decimal("0.00"),
         "paid": Decimal("0.00"),
         "waived": Decimal("0.00"),
@@ -303,8 +391,12 @@ def _invoice_period_report(invoices):
         summary["invoiced"] += invoice.total
         if move_in:
             summary["move_in_invoiced"] += invoice.total
+            summary["move_in_paid"] += paid
         elif invoice.invoice_type == Invoice.TYPE_STANDARD:
             summary["monthly_invoiced"] += invoice.total
+            summary["monthly_paid"] += paid
+            summary["monthly_waived"] += waived
+            summary["monthly_balance"] += balance
         else:
             summary["other_invoiced"] += invoice.total
         summary["paid"] += paid
@@ -330,35 +422,6 @@ def _invoice_period_report(invoices):
     return summary, records
 
 
-def _property_filter(request, branches):
-    raw_property_id = request.GET.get("property_id", "").strip()
-    if not raw_property_id:
-        return None, None
-    try:
-        property_id = int(raw_property_id)
-        if property_id <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        return None, _problem(
-            400,
-            "Invalid property",
-            "property_id must be a positive integer.",
-            "invalid-property",
-        )
-    property_obj = Property.objects.filter(
-        pk=property_id,
-        branch__in=branches,
-    ).first()
-    if property_obj is None:
-        return None, _problem(
-            404,
-            "Property not found",
-            "The property is not part of this agency and branch scope.",
-            "property-not-found",
-        )
-    return property_obj, None
-
-
 def _branch_metrics(branches, start, end):
     rows = []
     for branch in branches.order_by("name", "id"):
@@ -371,14 +434,25 @@ def _branch_metrics(branches, start, end):
             start,
             end,
         )
-        arrears_items = arrears_for_accessible_invoices(
-            Invoice.objects.filter(branch=branch, status=Invoice.STATUS_ISSUED),
-            timezone.localdate(),
+        move_in_invoices = Invoice.objects.filter(
+            branch=branch,
+            status=Invoice.STATUS_ISSUED,
+            period_start__range=(start, end),
+            lines__metadata__move_in_charge_id__isnull=False,
+        ).distinct()
+        move_in_invoiced = (
+            move_in_invoices.aggregate(total=Sum("total"))["total"]
+            or Decimal("0.00")
         )
-        arrears_total = sum(
-            (item["total_due"] for item in arrears_items),
-            Decimal("0.00"),
+        move_in_collected = _invoice_collections(
+            move_in_invoices.values_list("pk", flat=True)
         )
+        _, move_out_refunded = _move_out_refund_totals(
+            Branch.objects.filter(pk=branch.pk),
+            start,
+            end,
+        )
+        arrears_total = max(billed - collected, Decimal("0.00"))
         rows.append(
             {
                 "id": branch.pk,
@@ -390,6 +464,9 @@ def _branch_metrics(branches, start, end):
                 "occupancy_rate": round(occupied * 100 / unit_count, 1) if unit_count else 0,
                 "billed": str(billed),
                 "collected": str(collected),
+                "move_in_invoiced": str(move_in_invoiced),
+                "move_in_collected": str(move_in_collected),
+                "move_out_refunded": str(move_out_refunded),
                 "arrears": str(arrears_total),
             }
         )
@@ -415,6 +492,9 @@ def director_overview(request):
         "occupied_units": sum(row["occupied_units"] for row in metrics),
         "billed": str(sum((Decimal(row["billed"]) for row in metrics), Decimal("0.00"))),
         "collected": str(sum((Decimal(row["collected"]) for row in metrics), Decimal("0.00"))),
+        "move_in_invoiced": str(sum((Decimal(row["move_in_invoiced"]) for row in metrics), Decimal("0.00"))),
+        "move_in_collected": str(sum((Decimal(row["move_in_collected"]) for row in metrics), Decimal("0.00"))),
+        "move_out_refunded": str(sum((Decimal(row["move_out_refunded"]) for row in metrics), Decimal("0.00"))),
         "arrears": str(sum((Decimal(row["arrears"]) for row in metrics), Decimal("0.00"))),
     }
     totals["occupancy_rate"] = (
@@ -668,6 +748,12 @@ def director_property_detail(request, property_id):
         period_start__range=(start, end),
     )
     summary, invoice_records = _invoice_period_report(invoices)
+    _, move_out_refunded = _move_out_refund_totals(
+        Branch.objects.filter(pk=property_obj.branch_id),
+        start,
+        end,
+        property_obj,
+    )
     expenses = PropertyExpense.objects.filter(
         property=property_obj,
         status=PropertyExpense.STATUS_APPROVED,
@@ -812,11 +898,16 @@ def director_property_detail(request, property_id):
                 "invoiced": str(summary["invoiced"]),
                 "move_in_invoiced": str(summary["move_in_invoiced"]),
                 "monthly_invoiced": str(summary["monthly_invoiced"]),
+                "monthly_paid": str(summary["monthly_paid"]),
+                "monthly_waived": str(summary["monthly_waived"]),
+                "monthly_balance": str(summary["monthly_balance"]),
+                "move_in_paid": str(summary["move_in_paid"]),
                 "other_invoiced": str(summary["other_invoiced"]),
                 "paid": str(summary["paid"]),
                 "waived": str(summary["waived"]),
                 "balance": str(summary["balance"]),
                 "expenses": str(expenses),
+                "move_out_refunded": str(move_out_refunded),
             },
             "units": unit_records,
         }
@@ -860,10 +951,7 @@ def director_financials(request):
     branches, error = _branch_scope(request, membership)
     if error:
         return error
-    start, end, error = _month_parameter(request)
-    if error:
-        return error
-    property_obj, error = _property_filter(request, branches)
+    start, end, error = _financial_period_parameter(request)
     if error:
         return error
     invoice_queryset = Invoice.objects.filter(
@@ -871,32 +959,18 @@ def director_financials(request):
         status=Invoice.STATUS_ISSUED,
         period_start__range=(start, end),
     )
-    allocations = PaymentAllocation.objects.filter(
-        invoice__branch__in=branches,
-        payment__received_at__date__range=(start, end),
-    ).exclude(
-        payment__instrument_status__in=(
-            Payment.INSTRUMENT_PENDING,
-            Payment.INSTRUMENT_BOUNCED,
-        )
-    )
-    waiver_requests = InvoiceWaiverRequest.objects.filter(
-        status=InvoiceWaiverRequest.STATUS_PENDING,
-        unit__property__branch__in=branches,
-        period_start__range=(start, end),
-    )
-    if property_obj:
-        invoice_queryset = invoice_queryset.filter(
-            tenancy__unit__property=property_obj
-        )
-        allocations = allocations.filter(
-            invoice__tenancy__unit__property=property_obj
-        )
-        waiver_requests = waiver_requests.filter(
-            unit__property=property_obj
-        )
     invoice_summary, invoice_records = _invoice_period_report(invoice_queryset)
-    collected = allocations.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+    move_in_invoice_ids = [
+        item["id"] for item in invoice_records if item["is_move_in"]
+    ]
+    monthly_invoice_ids = [
+        item["id"]
+        for item in invoice_records
+        if not item["is_move_in"]
+        and item["invoice_type"] == Invoice.TYPE_STANDARD
+    ]
+    monthly_collected = _invoice_collections(monthly_invoice_ids, start, end)
+    move_in_collected = _invoice_collections(move_in_invoice_ids)
     remittances = list(
         LandlordRemittance.objects.filter(
             landlord__branch__in=branches,
@@ -906,218 +980,129 @@ def director_financials(request):
         .select_related("landlord__branch", "prepared_by", "reviewed_by")
         .order_by("-period_end", "-revision", "-id")
     )
-    if property_obj:
-        remittances = [
-            item
-            for item in remittances
-            if any(
-                isinstance(row, dict)
-                and str(row.get("property_id", row.get("id", ""))) == str(property_obj.pk)
-                for row in (
-                    item.statement_snapshot.get("properties") or []
-                    if isinstance(item.statement_snapshot, dict)
-                    else []
-                )
-            )
-        ]
-    not_rejected = [
-        item for item in remittances
-        if item.status != LandlordRemittance.STATUS_REJECTED
-    ]
-    pending = [
-        item for item in remittances
-        if item.status == LandlordRemittance.STATUS_AWAITING_APPROVAL
-    ]
-    approved = [
-        item for item in remittances
-        if item.status == LandlordRemittance.STATUS_APPROVED
-    ]
-    paid = [
-        item for item in remittances
-        if item.status == LandlordRemittance.STATUS_PAID
-    ]
-    pending_waivers = list(
-        waiver_requests
-        .select_related(
-            "invoice__tenancy__tenant",
-            "invoice__tenancy__unit__property",
-            "unit__property__branch",
-            "requested_by",
-        )
-        .prefetch_related("unit__tenancies__tenant")
-        .order_by("created_at", "id")[:200]
-    )
-    pending_waiver_count = waiver_requests.count()
-    approved_waivers = {
-        row["invoice_id"]: row["total"] or Decimal("0.00")
-        for row in ArrearsWaiver.objects.filter(
-            invoice_id__in=[item["id"] for item in invoice_records]
-        )
-        .values("invoice_id")
-        .annotate(total=Sum("amount"))
+    commission_revenue = Decimal("0.00")
+    for remittance in remittances:
+        if remittance.status == LandlordRemittance.STATUS_REJECTED:
+            continue
+        commission_revenue += remittance.commission_amount
+
+    cash_balances = {
+        pot: Decimal("0.00")
+        for pot in LedgerPot.values
     }
-    remittance_records = remittances[:200]
-    properties = Property.objects.filter(branch__in=branches).select_related(
-        "branch"
-    ).order_by("branch__name", "name", "id")
+    cash_account_lines = (
+        JournalLine.objects.filter(
+            entry__agency=membership.agency,
+            entry__posted_at__isnull=False,
+            account__account_type=ChartOfAccount.TYPE_ASSET,
+            account__pot__in=LedgerPot.values,
+        )
+        .filter(
+            Q(account__is_bank_account=True)
+            | Q(account__code__in=("1000", "1050", "1100", "1200"))
+        )
+        .values("account__pot")
+        .annotate(debits=Sum("debit"), credits=Sum("credit"))
+    )
+    for row in cash_account_lines:
+        cash_balances[row["account__pot"]] = (
+            (row["debits"] or Decimal("0.00"))
+            - (row["credits"] or Decimal("0.00"))
+        )
+
+    expense_totals = JournalLine.objects.filter(
+        entry__agency=membership.agency,
+        entry__posted_at__isnull=False,
+        entry__effective_at__date__range=(start, end),
+        account__account_type=ChartOfAccount.TYPE_EXPENSE,
+        account__pot=LedgerPot.AGENCY_INCOME,
+    ).aggregate(debits=Sum("debit"), credits=Sum("credit"))
+    agency_operating_expenses = (
+        (expense_totals["debits"] or Decimal("0.00"))
+        - (expense_totals["credits"] or Decimal("0.00"))
+    )
+    branch_id = request.GET.get("branch_id")
+    if branch_id:
+        expense_totals = JournalLine.objects.filter(
+            entry__agency=membership.agency,
+            entry__posted_at__isnull=False,
+            entry__effective_at__date__range=(start, end),
+            account__account_type=ChartOfAccount.TYPE_EXPENSE,
+            account__pot=LedgerPot.AGENCY_INCOME,
+            property__branch__in=branches,
+        ).aggregate(debits=Sum("debit"), credits=Sum("credit"))
+        agency_operating_expenses = (
+            (expense_totals["debits"] or Decimal("0.00"))
+            - (expense_totals["credits"] or Decimal("0.00"))
+        )
+    agency_net_operating_profit = commission_revenue - agency_operating_expenses
+    profit_is_agency_wide = not branch_id
+    move_out_refund_issued, move_out_refund_paid = _move_out_refund_totals(
+        branches,
+        start,
+        end,
+    )
+
+    tax_filings = list(
+        TaxFiling.objects.filter(
+            agency=membership.agency,
+            period_start__lte=end,
+            period_end__gte=start,
+        ).order_by("due_date", "tax_type", "id")
+    )
     return JsonResponse(
         {
             "agency": {"id": membership.agency_id, "name": membership.agency.name},
             "period": {"from": start.isoformat(), "to": end.isoformat()},
-            "selected_property_id": property_obj.pk if property_obj else None,
             "summary": {
-                "billed_rent": str(invoice_summary["invoiced"]),
-                "collected_rent": str(collected),
+                "billed_rent": str(invoice_summary["monthly_invoiced"]),
+                "gross_rent_expected": str(invoice_summary["monthly_invoiced"]),
+                "collected_rent": str(monthly_collected),
+                "agency_commission_revenue": str(commission_revenue),
+                "agency_operating_expenses": str(agency_operating_expenses),
+                "agency_net_operating_profit": str(agency_net_operating_profit),
                 "move_in_invoiced": str(invoice_summary["move_in_invoiced"]),
+                "move_in_collected": str(move_in_collected),
+                "move_out_refund_issued": str(move_out_refund_issued),
+                "move_out_refund_paid": str(move_out_refund_paid),
                 "monthly_invoiced": str(invoice_summary["monthly_invoiced"]),
                 "other_invoiced": str(invoice_summary["other_invoiced"]),
-                "paid_against_invoices": str(invoice_summary["paid"]),
-                "waived_amount": str(invoice_summary["waived"]),
-                "invoice_balance": str(invoice_summary["balance"]),
-                "remittance_total": str(
-                    sum((item.net_payout for item in not_rejected), Decimal("0.00"))
-                ),
-                "remittance_count": len(remittances),
-                "pending_approval_count": len(pending),
-                "pending_approval": str(
-                    sum((item.net_payout for item in pending), Decimal("0.00"))
-                ),
-                "approved_payout_count": len(approved),
-                "approved_payouts": str(
-                    sum((item.net_payout for item in approved), Decimal("0.00"))
-                ),
-                "paid_payout_count": len(paid),
-                "paid_payouts": str(
-                    sum((item.net_payout for item in paid), Decimal("0.00"))
-                ),
-                "tax_withheld": str(
-                    sum(
-                        (item.tax_amount or Decimal("0.00") for item in not_rejected),
-                        Decimal("0.00"),
-                    )
-                ),
-            },
-            "remittances": [_remittance_payload(item) for item in remittance_records],
-            "property_options": [
-                {
-                    "id": item.pk,
-                    "name": item.name,
-                    "branch_name": item.branch.name,
-                }
-                for item in properties
-            ],
-            "pending_waiver_count": pending_waiver_count,
-            "waiver_requests": [
-                {
-                    "id": item.pk,
-                    "invoice_id": item.invoice_id,
-                    "invoice_number": item.invoice.number if item.invoice_id else None,
-                    "invoice_status": item.invoice.status if item.invoice_id else None,
-                    "invoice_total": str(item.invoice.total) if item.invoice_id else None,
-                    "waived_amount": str(approved_waivers.get(item.invoice_id, Decimal("0.00"))),
-                    "net_amount_due": str(
-                        max(
-                            item.invoice.total - approved_waivers.get(item.invoice_id, Decimal("0.00")),
-                            Decimal("0.00"),
-                        )
-                    ) if item.invoice_id else None,
-                    "requested_amount": str(item.amount),
-                    "reason": item.reason,
-                    "requested_by": item.requested_by.get_full_name() or item.requested_by.get_username(),
-                    "created_at": item.created_at.isoformat(),
-                    "billing_month": item.period_start.strftime("%B %Y"),
-                    "tenant_name": (
-                        item.invoice.tenancy.tenant.name
-                        if item.invoice_id
-                        else next(
-                            (
-                                tenancy.tenant.name
-                                for tenancy in item.unit.tenancies.all()
-                                if tenancy.start_date <= item.period_start
-                                and (tenancy.end_date is None or tenancy.end_date >= item.period_start)
-                            ),
-                            "No active tenancy",
-                        )
+                "paid_against_invoices": str(monthly_collected),
+                "arrears": str(invoice_summary["monthly_balance"]),
+                "paid_payouts": str(sum(
+                    (
+                        item.net_payout
+                        for item in remittances
+                        if item.status == LandlordRemittance.STATUS_PAID
                     ),
-                    "unit_code": item.unit.code,
-                    "property_name": item.unit.property.name,
-                    "branch_name": item.unit.property.branch.name,
+                    Decimal("0.00"),
+                )),
+            },
+            "three_pot_balances": {
+                "agency_income": str(cash_balances[LedgerPot.AGENCY_INCOME]),
+                "landlord_trust": str(cash_balances[LedgerPot.LANDLORD_TRUST]),
+                "deposit_trust": str(cash_balances[LedgerPot.DEPOSIT_TRUST]),
+                "scope": "agency",
+            },
+            "profit_scope": "agency" if profit_is_agency_wide else "branch",
+            "tax_filings": [
+                {
+                    "id": item.pk,
+                    "tax_type": item.tax_type,
+                    "period_start": item.period_start.isoformat(),
+                    "period_end": item.period_end.isoformat(),
+                    "due_date": item.due_date.isoformat(),
+                    "taxable_amount": str(item.taxable_amount),
+                    "tax_amount": str(item.tax_amount),
+                    "status": item.status,
+                    "receipt_reference": item.receipt_reference or None,
+                    "filed_at": item.filed_at.isoformat() if item.filed_at else None,
                 }
-                for item in pending_waivers
+                for item in tax_filings
             ],
+            "remittances": [_remittance_payload(item) for item in remittances],
         }
     )
-
-
-@require_POST
-def director_remittance_decision(request, remittance_id):
-    try:
-        body = json.loads(request.body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        body = None
-    if not isinstance(body, dict):
-        return _problem(400, "Invalid request", "A JSON object is required.", "invalid-request")
-    membership, error = _director_membership(request, body.get("agency_id"))
-    if error:
-        return error
-    action = body.get("action")
-    review_note = str(body.get("review_note") or "").strip()
-    if action not in {"approve", "reject"} or (action == "reject" and not review_note):
-        return _problem(
-            400,
-            "Invalid decision",
-            "Choose approve, or provide a review note when rejecting.",
-            "invalid-landlord-remittance-decision",
-        )
-    with transaction.atomic():
-        remittance = (
-            LandlordRemittance.objects.select_for_update(of=("self",))
-            .filter(
-                pk=remittance_id,
-                landlord__branch__agency=membership.agency,
-            )
-            .select_related("landlord__branch", "prepared_by", "reviewed_by")
-            .first()
-        )
-        if remittance is None:
-            return _problem(404, "Remittance not found", "The remittance is not part of this agency.", "landlord-remittance-not-found")
-        if remittance.status != LandlordRemittance.STATUS_AWAITING_APPROVAL:
-            return _problem(409, "Remittance unavailable", "Only a remittance awaiting approval can be reviewed.", "landlord-remittance-conflict")
-        if remittance.prepared_by_id == request.user.pk:
-            return _problem(403, "Permission denied", "The remittance preparer cannot review their own remittance.", "landlord-remittance-self-approval-denied")
-        remittance.status = (
-            LandlordRemittance.STATUS_REJECTED
-            if action == "reject"
-            else (
-                LandlordRemittance.STATUS_NO_PAYOUT
-                if remittance.net_payout == 0
-                else LandlordRemittance.STATUS_APPROVED
-            )
-        )
-        remittance.reviewed_by = request.user
-        remittance.reviewed_at = timezone.now()
-        remittance.rejection_reason = review_note if action == "reject" else ""
-        try:
-            remittance.full_clean()
-            remittance.save(
-                update_fields=[
-                    "status",
-                    "reviewed_by",
-                    "reviewed_at",
-                    "rejection_reason",
-                    "updated_at",
-                ]
-            )
-        except (ValidationError, ValueError, IntegrityError) as error:
-            return _problem(400, "Invalid decision", str(error), "invalid-landlord-remittance-decision")
-        record_audit_event(
-            request,
-            f"landlord_remittance.{remittance.status}",
-            "LandlordRemittance",
-            new_values=_remittance_payload(remittance),
-            agency=membership.agency,
-        )
-    return JsonResponse({"remittance": _remittance_payload(remittance)})
 
 
 @require_GET
@@ -1225,9 +1210,6 @@ def director_settings(request):
         return JsonResponse(_settings_payload(settings_record, branches))
 
     allowed = {
-        "mri_tax_rate",
-        "commission_vat_enabled",
-        "commission_vat_rate",
         "grace_period_days",
         "penalty_type",
         "penalty_rate",
@@ -1250,7 +1232,7 @@ def director_settings(request):
             str(branch.pk): branch.paybill_numbers for branch in branches
         },
     }
-    decimal_fields = ("mri_tax_rate", "commission_vat_rate", "penalty_rate", "penalty_flat_fee")
+    decimal_fields = ("penalty_rate", "penalty_flat_fee")
     try:
         for field in decimal_fields:
             if field in body:
@@ -1262,10 +1244,6 @@ def director_settings(request):
             settings_record.grace_period_days = int(value)
     except (InvalidOperation, TypeError, ValueError):
         return _problem(400, "Invalid settings", "Tax and penalty rates must be valid numbers and grace_period_days must be an integer.", "invalid-agency-settings")
-    if "commission_vat_enabled" in body:
-        if not isinstance(body["commission_vat_enabled"], bool):
-            return _problem(400, "Invalid settings", "commission_vat_enabled must be a boolean.", "invalid-agency-settings")
-        settings_record.commission_vat_enabled = body["commission_vat_enabled"]
     if "penalty_type" in body:
         settings_record.penalty_type = body["penalty_type"]
     if "sms_templates" in body:
@@ -1339,3 +1317,134 @@ def director_settings(request):
     except (ValidationError, IntegrityError, ValueError) as error:
         return _problem(400, "Invalid settings", str(error), "invalid-agency-settings")
     return JsonResponse(_settings_payload(settings_record, branches))
+
+
+def _tax_configuration_payload(configuration):
+    return {
+        "id": configuration.pk,
+        "version": configuration.version,
+        "effective_from": configuration.effective_from.isoformat(),
+        "effective_to": (
+            configuration.effective_to.isoformat()
+            if configuration.effective_to
+            else None
+        ),
+        "status": configuration.status,
+        "vat_registered": configuration.vat_registered,
+        "vat_rate": str(configuration.vat_rate),
+        "vat_on_commission_mode": configuration.vat_on_commission_mode,
+        "mri_rate": str(configuration.mri_rate),
+        "default_commission_rate": str(configuration.default_commission_rate),
+        "default_letting_fee_rate": str(configuration.default_letting_fee_rate),
+        "monthly_remittance_day": configuration.monthly_remittance_day,
+        "grace_period_days": configuration.grace_period_days,
+        "configured_by": configuration.configured_by.get_full_name()
+        or configuration.configured_by.get_username(),
+        "configured_at": configuration.created_at.isoformat()
+        if configuration.created_at
+        else None,
+    }
+
+
+@require_http_methods(["GET", "POST"])
+def director_tax_configurations(request):
+    if request.method == "GET":
+        agency_id = request.GET.get("agency_id")
+        body = None
+    else:
+        try:
+            body = json.loads(request.body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            return _problem(400, "Invalid request", "A JSON object is required.", "invalid-request")
+        agency_id = body.get("agency_id")
+    membership, error = _director_membership(request, agency_id)
+    if error:
+        return error
+
+    configurations = TaxConfiguration.objects.filter(
+        agency=membership.agency,
+    ).select_related("configured_by").order_by(
+        "-effective_from", "-version"
+    )
+    if request.method == "GET":
+        today = timezone.localdate()
+        policy = configurations.filter(
+            status=TaxConfiguration.STATUS_APPROVED,
+            effective_from__lte=today,
+        ).filter(
+            Q(effective_to__isnull=True) | Q(effective_to__gte=today)
+        ).first()
+        latest_approved = configurations.filter(
+            status=TaxConfiguration.STATUS_APPROVED,
+        ).first()
+        form_defaults = policy or latest_approved or TaxConfiguration(
+            agency=membership.agency,
+            effective_from=next_month_start(),
+            configured_by=request.user,
+            verification_notice=CPA_K_VERIFICATION_NOTICE,
+        )
+        response_defaults = _tax_configuration_payload(form_defaults)
+        for key in (
+            "id",
+            "version",
+            "effective_to",
+            "status",
+            "configured_by",
+            "configured_at",
+            "mri_filing_mode",
+        ):
+            response_defaults.pop(key, None)
+        response_defaults["effective_from"] = next_month_start().isoformat()
+        return JsonResponse({
+            "active": _tax_configuration_payload(policy) if policy else None,
+            "form_defaults": response_defaults,
+            "configurations": [
+                _tax_configuration_payload(item)
+                for item in configurations[:25]
+            ],
+        })
+
+    allowed = {
+        "agency_id",
+        "effective_from",
+        "vat_registered",
+        "vat_rate",
+        "vat_on_commission_mode",
+        "mri_rate",
+        "default_commission_rate",
+        "default_letting_fee_rate",
+        "monthly_remittance_day",
+        "grace_period_days",
+    }
+    if set(body) - allowed:
+        return _problem(400, "Invalid tax policy", "The request contains unsupported fields.", "invalid-tax-policy")
+    today = timezone.localdate()
+    previous_policy = configurations.filter(
+        status=TaxConfiguration.STATUS_APPROVED,
+        effective_from__lte=today,
+    ).filter(
+        Q(effective_to__isnull=True) | Q(effective_to__gte=today)
+    ).first()
+    try:
+        configuration = set_tax_configuration(
+            agency=membership.agency,
+            configured_by=request.user,
+            values={key: value for key, value in body.items() if key != "agency_id"},
+        )
+    except ValidationError as error:
+        detail = error.message_dict if hasattr(error, "message_dict") else str(error)
+        return _problem(400, "Invalid tax policy", detail, "invalid-tax-policy")
+    record_audit_event(
+        request,
+        "tax_policy.configured",
+        "TaxConfiguration",
+        old_values=_tax_configuration_payload(previous_policy) if previous_policy else None,
+        new_values=_tax_configuration_payload(configuration),
+        agency=membership.agency,
+    )
+    return JsonResponse(
+        {"configuration": _tax_configuration_payload(configuration)},
+        status=201,
+    )

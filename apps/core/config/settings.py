@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+from celery.schedules import crontab
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -110,6 +111,13 @@ if AUTH_TENANT_SESSION_AGE_SECONDS <= 0:
     raise ImproperlyConfigured(
         "AUTH_TENANT_SESSION_AGE_SECONDS must be a positive integer."
     )
+AUTH_STAFF_IDLE_TIMEOUT_SECONDS = int(
+    os.environ.get("AUTH_STAFF_IDLE_TIMEOUT_SECONDS", "1800")
+)
+if AUTH_STAFF_IDLE_TIMEOUT_SECONDS <= 0:
+    raise ImproperlyConfigured(
+        "AUTH_STAFF_IDLE_TIMEOUT_SECONDS must be a positive integer."
+    )
 
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
@@ -145,6 +153,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "users.middleware.FinanceStaffSessionSecurityMiddleware",
     "users.middleware.ResidentialSessionAccessMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
@@ -250,6 +259,14 @@ CELERY_BEAT_SCHEDULE = {
     "run-monthly-billing-cycle": {
         "task": "users.tasks.run_monthly_billing_cycle",
         "schedule": 60.0,
+    },
+    "lock-monthly-accounting-periods": {
+        "task": "users.tasks.lock_monthly_accounting_periods",
+        "schedule": crontab(minute=59, hour=23, day_of_month="9"),
+    },
+    "generate-monthly-remittances": {
+        "task": "users.tasks.generate_monthly_remittances",
+        "schedule": crontab(minute=5, hour=0, day_of_month="10"),
     },
 }
 STATIC_URL = "static/"

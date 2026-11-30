@@ -16,12 +16,20 @@ export default function WorkspaceSelectionPage() {
   const router = useRouter();
   const [account, setAccount] = useState<Account | null>(null);
   const [error, setError] = useState('');
+  const [needsSignIn, setNeedsSignIn] = useState(false);
 
   useEffect(() => {
     let active = true;
     void fetch('/api/auth/me', { cache: 'no-store' })
       .then(async (response) => {
         const payload = await response.json();
+        if (response.status === 401) {
+          if (active) {
+            setNeedsSignIn(true);
+            setError('Your sign-in is not active. Sign in to choose a workspace.');
+          }
+          return;
+        }
         if (!response.ok || !payload.user) {
           throw new Error(payload.detail || 'Sign in to choose a workspace.');
         }
@@ -89,6 +97,15 @@ export default function WorkspaceSelectionPage() {
           </div>
         )}
         {error && <p role="alert" className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">{error}</p>}
+        {needsSignIn && (
+          <button
+            type="button"
+            onClick={() => router.replace('/login')}
+            className="mt-3 rounded-xl bg-[#123b2c] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#0e3024]"
+          >
+            Sign in
+          </button>
+        )}
         <div className="mt-6 grid gap-3 sm:grid-cols-2">
           {workspaces.map((workspace) => (
             <button

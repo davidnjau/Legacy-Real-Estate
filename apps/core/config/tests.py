@@ -1,4 +1,5 @@
 import calendar
+import csv
 import json
 import re
 from datetime import date, datetime, timedelta
@@ -18,6 +19,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import DatabaseError, connection, transaction
+from django.db.models import Sum
 from django.test import (
     Client,
     RequestFactory,
@@ -29,10 +31,12 @@ from django.utils import timezone
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 from openpyxl import Workbook
+from botocore.exceptions import ClientError
 
 from users import daraja
 from users.admin import AuditedGroupAdmin, AuditLogAdmin, BranchAdmin
 from users.audit import record_audit_event
+from users.financial_policies import next_month_start
 from users.move_in import sync_move_in_occupancy
 from users.models import (
     Agency,
@@ -49,17 +53,22 @@ from users.models import (
     BankStatementRow,
     Block,
     Branch,
+    ChartOfAccount,
     CaretakerInvitation,
     DepositAccount,
     DepositEntry,
+    DepositRefundPayable,
     DirectorActivationChallenge,
     Floor,
     Invoice,
     InvoiceLine,
     InvoiceWaiverRequest,
+    JournalEntry,
+    JournalLine,
     Landlord,
     LandlordActivationChallenge,
     LandlordRemittance,
+    LedgerPot,
     MaintenanceCostAllocation,
     MaintenanceQuotation,
     MaintenanceTicket,
@@ -73,10 +82,12 @@ from users.models import (
     MoveInPayment,
     MoveInSettlement,
     MoveOutNotice,
+    MoveOutRefundInvoice,
     MoveOutSettlement,
     MpesaCallback,
     Payment,
     PaymentAllocation,
+    PayrollRun,
     PhoneOTPChallenge,
     Property,
     PropertyBillingSettings,
@@ -93,10 +104,14 @@ from users.models import (
     SMSLoginChallenge,
     StaffActivationChallenge,
     Tenancy,
+    TenantBlacklistReview,
     Tenant,
+    TenantExitReceivable,
     TenantActivationChallenge,
     TenantCredit,
     TenantDocument,
+    TaxConfiguration,
+    TaxFiling,
     TOTPLoginChallenge,
     Unit,
     UnitCharge,
@@ -896,6 +911,42 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(unauthenticated.status_code, 401)
 
+    def test_property_officer_cannot_manage_agency_staff(self):
+        agent = self.create_user(email="staff-access-agent@example.com")
+        membership, _ = AgencyMembership.objects.get_or_create(
+            profile=agent.profile,
+            agency=self.nairobi.agency,
+        )
+        membership.roles.add(Group.objects.get(name="Property Officer / Agent"))
+        membership.branches.add(self.nairobi)
+        self.client.force_login(agent)
+
+        response = self.client.get(
+            f"/api/v1/director/staff?agency_id={self.nairobi.agency_id}"
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_finance_staff_session_expires_after_idle_timeout(self):
+        accountant = self.create_user(email="idle-accountant@example.com")
+        accountant.groups.add(Group.objects.get(name="Accountant"))
+        self.client.force_login(accountant)
+
+        initial = self.client.get("/api/v1/auth/me")
+        self.assertEqual(initial.status_code, 200)
+        session = self.client.session
+        session["finance_staff_last_activity_at"] = (
+            timezone.now()
+            - timedelta(seconds=settings.AUTH_STAFF_IDLE_TIMEOUT_SECONDS + 1)
+        ).isoformat()
+        session.save()
+
+        expired = self.client.get("/api/v1/auth/me")
+
+        self.assertEqual(expired.status_code, 401)
+        self.assertEqual(expired.json()["error"], "staff-session-idle-timeout")
+        self.assertEqual(self.client.get("/api/v1/auth/me").status_code, 401)
+
     def test_director_reports_and_audit_are_agency_scoped(self):
         director = self.create_user(email="director-reports@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
@@ -962,80 +1013,14 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(forbidden.status_code, 403)
 
-    def test_director_financials_include_scoped_waivers_and_uncapped_remittance_totals(self):
+    def test_director_financials_show_all_remittances_without_approval_data(self):
         director = self.create_user(email="director-financials-waivers@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=director.profile,
             agency=self.nairobi.agency,
         )
         membership.roles.add(Group.objects.get(name=SUPER_ADMIN_ROLE))
-        requester = self.create_user(
-            email="financials-waiver-requester@example.com",
-            phone="254712349800",
-        )
-        property_obj = Property.objects.create(
-            branch=self.nairobi,
-            name="Financials Waiver Property",
-            property_type="Apartment",
-            location="Nairobi",
-        )
-        tenant = Tenant.objects.create(
-            branch=self.nairobi,
-            tenant_type=Tenant.INDIVIDUAL,
-            name="Financials Waiver Tenant",
-            national_id_or_passport="ID-FINANCIALS-WAIVER-1",
-            phone="254712349801",
-        )
-        unit = Unit.objects.create(property=property_obj, code="FW-001", unit_type="Studio")
-        tenancy = Tenancy.objects.create(
-            unit=unit,
-            tenant=tenant,
-            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
-            start_date=timezone.localdate().replace(day=1),
-            due_day=5,
-        )
         today = timezone.localdate()
-        invoice = Invoice.objects.create(
-            branch=self.nairobi,
-            tenancy=tenancy,
-            number="DIRECTOR-FINANCIALS-WAIVER",
-            period_start=today.replace(day=1),
-            period_end=today,
-            due_date=today.replace(day=1),
-            total=Decimal("1000.00"),
-        )
-        InvoiceWaiverRequest.objects.create(
-            invoice=invoice,
-            amount=Decimal("100.00"),
-            reason="Approved maintenance disruption credit",
-            requested_by=requester,
-        )
-        pre_invoice_unit = Unit.objects.create(
-            property=property_obj,
-            code="FW-002",
-            unit_type="Studio",
-        )
-        pre_invoice_tenant = Tenant.objects.create(
-            branch=self.nairobi,
-            tenant_type=Tenant.INDIVIDUAL,
-            name="Pre-invoice Waiver Tenant",
-            national_id_or_passport="ID-FINANCIALS-WAIVER-2",
-            phone="254712349803",
-        )
-        Tenancy.objects.create(
-            unit=pre_invoice_unit,
-            tenant=pre_invoice_tenant,
-            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
-            start_date=today.replace(day=1),
-            due_day=5,
-        )
-        InvoiceWaiverRequest.objects.create(
-            unit=pre_invoice_unit,
-            period_start=today.replace(day=1),
-            amount=Decimal("75.00"),
-            reason="Pre-invoice maintenance credit",
-            requested_by=requester,
-        )
         landlord = Landlord.objects.create(
             branch=self.nairobi,
             name="Financials Remittance Landlord",
@@ -1054,7 +1039,7 @@ class UserAccessTests(TestCase):
                 expenses_amount=Decimal("0.00"),
                 tax_amount=Decimal("0.50"),
                 net_payout=Decimal("8.50"),
-                prepared_by=requester,
+                prepared_by=director,
             )
             for index in range(1, 202)
         ]
@@ -1066,26 +1051,164 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(response.status_code, 200, response.content)
         payload = response.json()
-        self.assertEqual(payload["summary"]["remittance_count"], 201)
-        self.assertEqual(payload["summary"]["pending_approval_count"], 201)
-        self.assertEqual(payload["summary"]["pending_approval"], "1708.50")
-        self.assertEqual(payload["summary"]["tax_withheld"], "100.50")
-        self.assertEqual(len(payload["remittances"]), 200)
-        self.assertEqual(payload["pending_waiver_count"], 2)
-        linked_request = next(item for item in payload["waiver_requests"] if item["invoice_id"] == invoice.pk)
-        unlinked_request = next(item for item in payload["waiver_requests"] if item["invoice_id"] is None)
-        self.assertEqual(linked_request["requested_amount"], "100.00")
-        self.assertEqual(linked_request["tenant_name"], tenant.name)
-        self.assertIsNone(unlinked_request["invoice_total"])
-        self.assertEqual(unlinked_request["tenant_name"], pre_invoice_tenant.name)
+        self.assertEqual(len(payload["remittances"]), 201)
+        self.assertNotIn("waiver_requests", payload)
+        self.assertNotIn("pending_waiver_count", payload)
+        self.assertNotIn("pending_approval", payload["summary"])
+        self.assertNotIn("pending_approval_count", payload["summary"])
+        self.assertNotIn("remittance_count", payload["summary"])
 
         other_branch_response = self.client.get(
             f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
             f"&branch_id={self.nakuru.pk}"
         )
         self.assertEqual(other_branch_response.status_code, 200, other_branch_response.content)
-        self.assertEqual(other_branch_response.json()["waiver_requests"], [])
-        self.assertEqual(other_branch_response.json()["pending_waiver_count"], 0)
+        self.assertEqual(other_branch_response.json()["remittances"], [])
+
+    def test_director_financials_include_pot_balances_profit_and_tax_filings(self):
+        director = self.create_user(email="director-financials-ledger@example.com")
+        membership, _ = AgencyMembership.objects.get_or_create(
+            profile=director.profile,
+            agency=self.nairobi.agency,
+        )
+        membership.roles.add(Group.objects.get(name=SUPER_ADMIN_ROLE))
+        today = timezone.localdate()
+        period_start = today.replace(day=1)
+        posted_at = timezone.now()
+        for index, (pot, balance) in enumerate(
+            (
+                (LedgerPot.AGENCY_INCOME, "1200.00"),
+                (LedgerPot.LANDLORD_TRUST, "2400.00"),
+                (LedgerPot.DEPOSIT_TRUST, "3600.00"),
+            ),
+            start=1,
+        ):
+            account = ChartOfAccount.objects.create(
+                agency=self.nairobi.agency,
+                code=f"TEST-CASH-{index}",
+                name=f"Test cash pot {index}",
+                account_type=ChartOfAccount.TYPE_ASSET,
+                pot=pot,
+                is_bank_account=True,
+            )
+            entry = JournalEntry.objects.create(
+                agency=self.nairobi.agency,
+                reference=f"TEST-FINANCIALS-CASH-{index}",
+                event_type="adjustment",
+                description=f"Test cash balance {index}",
+                effective_at=posted_at,
+                created_by=director,
+            )
+            JournalLine.objects.create(
+                entry=entry,
+                account=account,
+                debit=Decimal(balance),
+            )
+            JournalEntry.objects.filter(pk=entry.pk).update(posted_at=posted_at)
+
+        expense_account = ChartOfAccount.objects.create(
+            agency=self.nairobi.agency,
+            code="TEST-OPERATING-EXPENSE",
+            name="Test operating expense",
+            account_type=ChartOfAccount.TYPE_EXPENSE,
+            pot=LedgerPot.AGENCY_INCOME,
+        )
+        expense_entry = JournalEntry.objects.create(
+            agency=self.nairobi.agency,
+            reference="TEST-FINANCIALS-EXPENSE",
+            event_type="adjustment",
+            description="Test operating expense",
+            effective_at=posted_at,
+            created_by=director,
+        )
+        JournalLine.objects.create(
+            entry=expense_entry,
+            account=expense_account,
+            debit=Decimal("250.00"),
+        )
+        JournalEntry.objects.filter(pk=expense_entry.pk).update(posted_at=posted_at)
+        landlord = Landlord.objects.create(
+            branch=self.nairobi,
+            name="Financials Ledger Landlord",
+            id_or_registration_number="FINANCIALS-LEDGER-LANDLORD",
+            phone="254712349820",
+        )
+        LandlordRemittance.objects.create(
+            landlord=landlord,
+            period_start=period_start,
+            period_end=today,
+            statement_snapshot={"properties": []},
+            collected_amount=Decimal("1000.00"),
+            commission_amount=Decimal("1000.00"),
+            expenses_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            net_payout=Decimal("1000.00"),
+            status=LandlordRemittance.STATUS_AWAITING_APPROVAL,
+            prepared_by=director,
+        )
+        PayrollRun.objects.create(
+            agency=self.nairobi.agency,
+            period_start=period_start,
+            period_end=today,
+            status=PayrollRun.STATUS_PAID,
+            total_gross=Decimal("500.00"),
+            prepared_by=director,
+        )
+        filing = TaxFiling.objects.create(
+            agency=self.nairobi.agency,
+            tax_type=TaxFiling.TAX_MRI_WITHHELD,
+            period_start=period_start,
+            period_end=today,
+            due_date=today,
+            taxable_amount=Decimal("10000.00"),
+            tax_amount=Decimal("750.00"),
+            status=TaxFiling.STATUS_READY,
+        )
+        self.client.force_login(director)
+
+        response = self.client.get(
+            f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
+            f"&month={period_start:%Y-%m}"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        payload = response.json()
+        self.assertEqual(payload["three_pot_balances"]["agency_income"], "1200.00")
+        self.assertEqual(payload["three_pot_balances"]["landlord_trust"], "2400.00")
+        self.assertEqual(payload["three_pot_balances"]["deposit_trust"], "3600.00")
+        self.assertEqual(payload["summary"]["agency_commission_revenue"], "1000.00")
+        self.assertEqual(payload["summary"]["agency_operating_expenses"], "250.00")
+        self.assertNotIn("paid_payroll_cost", payload["summary"])
+        self.assertEqual(payload["summary"]["agency_net_operating_profit"], "750.00")
+        self.assertEqual(payload["profit_scope"], "agency")
+        self.assertEqual(payload["tax_filings"][0]["id"], filing.pk)
+        self.assertEqual(payload["tax_filings"][0]["status"], TaxFiling.STATUS_READY)
+
+        range_response = self.client.get(
+            f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
+            f"&from={period_start.isoformat()}&to={today.isoformat()}"
+        )
+        self.assertEqual(range_response.status_code, 200, range_response.content)
+        self.assertEqual(
+            range_response.json()["period"],
+            {"from": period_start.isoformat(), "to": today.isoformat()},
+        )
+
+        invalid_range = self.client.get(
+            f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
+            f"&from={period_start.isoformat()}"
+        )
+        self.assertEqual(invalid_range.status_code, 400)
+
+        branch_filtered = self.client.get(
+            f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
+            f"&month={period_start:%Y-%m}&branch_id={self.nairobi.pk}"
+        )
+        self.assertEqual(branch_filtered.status_code, 200, branch_filtered.content)
+        self.assertEqual(branch_filtered.json()["profit_scope"], "branch")
+        self.assertEqual(
+            branch_filtered.json()["summary"]["agency_net_operating_profit"],
+            "1000.00",
+        )
 
     def test_director_monthly_reports_follow_invoice_period_and_property_scope(self):
         director = self.create_user(email="director-period-report@example.com")
@@ -1253,19 +1376,26 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(financials.status_code, 200, financials.content)
         summary = financials.json()["summary"]
-        self.assertEqual(summary["billed_rent"], "1600.00")
+        self.assertEqual(summary["billed_rent"], "600.00")
+        self.assertEqual(summary["gross_rent_expected"], "600.00")
+        self.assertEqual(summary["collected_rent"], "0.00")
         self.assertEqual(summary["move_in_invoiced"], "1000.00")
-        self.assertEqual(summary["paid_against_invoices"], "500.00")
-        self.assertEqual(summary["waived_amount"], "100.00")
-        self.assertEqual(summary["invoice_balance"], "1000.00")
-        self.assertEqual(len(financials.json()["property_options"]), 2)
+        self.assertEqual(summary["move_in_collected"], "500.00")
+        self.assertEqual(summary["move_out_refund_issued"], "0.00")
+        self.assertEqual(summary["move_out_refund_paid"], "0.00")
+        self.assertEqual(summary["paid_against_invoices"], "0.00")
+        self.assertEqual(summary["arrears"], "600.00")
 
-        filtered = self.client.get(
-            f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
-            f"&month={period_start:%Y-%m}&property_id={property_obj.pk}"
+        overview = self.client.get(
+            f"/api/v1/director/overview?agency_id={self.nairobi.agency_id}"
+            f"&month={period_start:%Y-%m}"
         )
-        self.assertEqual(filtered.status_code, 200, filtered.content)
-        self.assertEqual(filtered.json()["summary"]["billed_rent"], "1000.00")
+        self.assertEqual(overview.status_code, 200, overview.content)
+        self.assertEqual(overview.json()["totals"]["billed"], "600.00")
+        self.assertEqual(overview.json()["totals"]["collected"], "0.00")
+        self.assertEqual(overview.json()["totals"]["move_in_invoiced"], "1000.00")
+        self.assertEqual(overview.json()["totals"]["move_in_collected"], "500.00")
+        self.assertEqual(overview.json()["totals"]["arrears"], "600.00")
 
         previous_month = self.client.get(
             f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
@@ -1281,6 +1411,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(detail.status_code, 200, detail.content)
         payload = detail.json()
         self.assertEqual(payload["summary"]["move_in_invoiced"], "1000.00")
+        self.assertEqual(payload["summary"]["monthly_invoiced"], "0.00")
         self.assertEqual(payload["summary"]["paid"], "500.00")
         self.assertEqual(payload["summary"]["waived"], "100.00")
         self.assertEqual(payload["summary"]["balance"], "400.00")
@@ -1499,7 +1630,7 @@ class UserAccessTests(TestCase):
             ["12345", "54321"],
         )
 
-    def test_director_remittance_decisions_enforce_agency_and_maker_checker(self):
+    def test_director_cannot_decide_remittance_approval(self):
         director = self.create_user(email="director-remittance@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=director.profile,
@@ -1529,73 +1660,17 @@ class UserAccessTests(TestCase):
             net_payout=Decimal("900.00"),
             prepared_by=preparer,
         )
-        self_remittance = LandlordRemittance.objects.create(
-            landlord=landlord,
-            period_start=today.replace(day=1),
-            period_end=today,
-            revision=2,
-            statement_snapshot={"items": []},
-            collected_amount=Decimal("1000.00"),
-            commission_amount=Decimal("100.00"),
-            expenses_amount=Decimal("0.00"),
-            tax_amount=Decimal("0.00"),
-            net_payout=Decimal("900.00"),
-            prepared_by=director,
-        )
-        other_agency = Agency.objects.create(name="Remittance Other Agency", slug="remittance-other")
-        other_branch = Branch.objects.create(
-            agency=other_agency,
-            name="Other Branch",
-            town="Mombasa",
-        )
-        other_landlord = Landlord.objects.create(
-            branch=other_branch,
-            name="Other Agency Landlord",
-            id_or_registration_number="OTHER-REMITTANCE-1",
-            phone="254712345610",
-        )
-        other_remittance = LandlordRemittance.objects.create(
-            landlord=other_landlord,
-            period_start=today.replace(day=1),
-            period_end=today,
-            statement_snapshot={"items": []},
-            collected_amount=Decimal("500.00"),
-            commission_amount=Decimal("50.00"),
-            expenses_amount=Decimal("0.00"),
-            tax_amount=Decimal("0.00"),
-            net_payout=Decimal("450.00"),
-            prepared_by=preparer,
-        )
         self.client.force_login(director)
 
-        self_approval = self.client.post(
-            f"/api/v1/director/remittances/{self_remittance.pk}/decision",
-            data={"agency_id": self.nairobi.agency_id, "action": "approve"},
-            content_type="application/json",
-        )
-        self.assertEqual(self_approval.status_code, 403)
-        outside_agency = self.client.post(
-            f"/api/v1/director/remittances/{other_remittance.pk}/decision",
-            data={"agency_id": self.nairobi.agency_id, "action": "approve"},
-            content_type="application/json",
-        )
-        self.assertEqual(outside_agency.status_code, 404)
-
-        approved = self.client.post(
+        decision = self.client.post(
             f"/api/v1/director/remittances/{remittance.pk}/decision",
             data={"agency_id": self.nairobi.agency_id, "action": "approve"},
             content_type="application/json",
         )
-        self.assertEqual(approved.status_code, 200, approved.content)
+        self.assertEqual(decision.status_code, 404)
         self.assertEqual(
-            approved.json()["remittance"]["status"],
-            LandlordRemittance.STATUS_APPROVED,
-        )
-        self.assertTrue(
-            AuditLog.objects.filter(
-                agency=self.nairobi.agency,
-                action="landlord_remittance.approved",
-            ).exists()
+            LandlordRemittance.objects.get(pk=remittance.pk).status,
+            LandlordRemittance.STATUS_AWAITING_APPROVAL,
         )
 
     @patch("users.views.queue_template_sms")
@@ -1618,6 +1693,13 @@ class UserAccessTests(TestCase):
                 "phone": "254712345606",
                 "id_or_registration_number": "LANDLORD-ONBOARD-1",
                 "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "bank_eft",
+                    "bank_name": "Test Bank",
+                    "account_name": "New Landlord",
+                    "account_number": "1234567890",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -1625,6 +1707,9 @@ class UserAccessTests(TestCase):
         self.assertTrue(invited.json()["activation_sms_queued"])
         self.assertFalse(invited.json()["activation_email_sent"])
         landlord = Landlord.objects.get(id_or_registration_number="LANDLORD-ONBOARD-1")
+        self.assertEqual(landlord.kra_pin, "A123456789B")
+        self.assertEqual(landlord.payout_details["method"], "bank_eft")
+        self.assertTrue(landlord.payout_details["verified"])
         user = self.user_model.objects.get(email="new-landlord@example.com")
         self.assertFalse(user.is_active)
         self.assertFalse(user.has_usable_password())
@@ -1717,6 +1802,12 @@ class UserAccessTests(TestCase):
                 "email": "existing-landlord-link@example.com",
                 "phone": "254712345606",
                 "id_or_registration_number": "WRONG-LANDLORD-ID",
+                "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "mpesa_b2c",
+                    "phone": "254712345606",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -1731,6 +1822,12 @@ class UserAccessTests(TestCase):
                 "email": "existing-landlord-link@example.com",
                 "phone": "254712345606",
                 "id_or_registration_number": "LANDLORD-LINK-1",
+                "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "mpesa_b2c",
+                    "phone": "254712345606",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -1856,7 +1953,14 @@ class UserAccessTests(TestCase):
                 "email": "assigned-landlord@example.com",
                 "phone": "254712345606",
                 "id_or_registration_number": "LANDLORD-PROPERTY-1",
-                "kra_pin": "",
+                "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "bank_eft",
+                    "bank_name": "Test Bank",
+                    "account_name": "Assigned Landlord",
+                    "account_number": "1234567890",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -1874,7 +1978,14 @@ class UserAccessTests(TestCase):
                 "email": "second-assigned-landlord@example.com",
                 "phone": "254712345607",
                 "id_or_registration_number": "LANDLORD-PROPERTY-2",
-                "kra_pin": "",
+                "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "bank_eft",
+                    "bank_name": "Test Bank",
+                    "account_name": "Second Landlord",
+                    "account_number": "1234567890",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -2062,6 +2173,138 @@ class UserAccessTests(TestCase):
         self.assertEqual(repeated.status_code, 200, repeated.content)
         self.assertEqual(repeated.json()["created"]["properties"], 0)
         self.assertEqual(len(repeated.json()["skipped"]), 1)
+
+    def test_property_registration_creates_agreement_and_exposes_agency_commission_default(self):
+        officer = self.create_user(email="property-agreement-officer@example.com")
+        membership, _ = AgencyMembership.objects.get_or_create(
+            profile=officer.profile,
+            agency=self.nairobi.agency,
+        )
+        membership.roles.add(Group.objects.get(name="Property Officer / Agent"))
+        membership.branches.add(self.nairobi)
+        TaxConfiguration.objects.create(
+            agency=self.nairobi.agency,
+            version=1,
+            effective_from=timezone.localdate().replace(day=1),
+            default_commission_rate=Decimal("8.50"),
+            status=TaxConfiguration.STATUS_APPROVED,
+            configured_by=officer,
+            approved_by=officer,
+            verification_notice="Verified by a qualified tax advisor.",
+        )
+        landlord = Landlord.objects.create(
+            branch=self.nairobi,
+            name="Agreement Landlord",
+            id_or_registration_number="AGREEMENT-LANDLORD-1",
+            kra_pin="A123456789B",
+            phone="254712345609",
+        )
+        self.client.force_login(officer)
+
+        landlords = self.client.get(
+            "/api/v1/property-officer/landlords",
+            {"agency_id": self.nairobi.agency_id},
+        )
+        self.assertEqual(landlords.status_code, 200, landlords.content)
+        self.assertEqual(landlords.json()["default_commission_rate"], "8.50")
+        landlord_payload = next(
+            item
+            for item in landlords.json()["landlords"]
+            if item["id"] == landlord.pk
+        )
+        self.assertEqual(landlord_payload["kra_pin"], "A123456789B")
+        self.assertFalse(landlord_payload["payout_destination_verified"])
+
+        response = self.client.post(
+            "/api/v1/properties/create",
+            data=json.dumps(
+                {
+                    "branch_id": self.nairobi.pk,
+                    "landlord_id": landlord.pk,
+                    "name": "Agreement Property",
+                    "property_type": "Apartment",
+                    "location": "Nairobi",
+                    "tax_classification": "residential",
+                    "management_agreement": {
+                        "effective_from": next_month_start().isoformat(),
+                        "commission_model": "mixed",
+                        "commission_rate": "8.50",
+                        "fixed_fee": "500.00",
+                        "mri_enabled": True,
+                        "payout_details": {
+                            "method": "bank_eft",
+                            "bank_name": "Test Bank",
+                            "account_name": "Agreement Landlord",
+                            "account_number": "1234567890",
+                            "verified": True,
+                        },
+                    },
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        property_obj = Property.objects.get(name="Agreement Property")
+        agreement = ManagementAgreement.objects.get(property=property_obj)
+        self.assertEqual(agreement.landlord_id, landlord.pk)
+        self.assertEqual(agreement.commission_model, "mixed")
+        self.assertEqual(agreement.commission_rate, Decimal("8.50"))
+        self.assertEqual(agreement.fixed_fee, Decimal("500.00"))
+        self.assertTrue(agreement.mri_enabled)
+        landlord.refresh_from_db()
+        self.assertTrue(landlord.payout_details["verified"])
+        self.assertEqual(landlord.payout_details["account_number"], "1234567890")
+        self.assertEqual(
+            agreement.terms,
+            {
+                "property_classification": "residential",
+                "mri_mode": "agency_withholds",
+            },
+        )
+
+    def test_property_registration_rejects_agreement_without_verified_landlord_payout(self):
+        officer = self.create_user(email="property-agreement-incomplete@example.com")
+        membership, _ = AgencyMembership.objects.get_or_create(
+            profile=officer.profile,
+            agency=self.nairobi.agency,
+        )
+        membership.roles.add(Group.objects.get(name="Property Officer / Agent"))
+        membership.branches.add(self.nairobi)
+        landlord = Landlord.objects.create(
+            branch=self.nairobi,
+            name="Incomplete Agreement Landlord",
+            id_or_registration_number="AGREEMENT-LANDLORD-2",
+            kra_pin="A123456789B",
+            phone="254712345610",
+        )
+        self.client.force_login(officer)
+
+        response = self.client.post(
+            "/api/v1/properties/create",
+            data=json.dumps(
+                {
+                    "branch_id": self.nairobi.pk,
+                    "landlord_id": landlord.pk,
+                    "name": "Unverified Agreement Property",
+                    "property_type": "Apartment",
+                    "location": "Nairobi",
+                    "tax_classification": "residential",
+                    "management_agreement": {
+                        "effective_from": next_month_start().isoformat(),
+                        "commission_model": "percentage",
+                        "commission_rate": "8.50",
+                        "fixed_fee": "0",
+                        "mri_enabled": True,
+                    },
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertFalse(
+            Property.objects.filter(name="Unverified Agreement Property").exists()
+        )
+        self.assertFalse(ManagementAgreement.objects.filter(landlord=landlord).exists())
 
     def test_property_officer_property_registration_stores_defaults_without_creating_units(self):
         officer = self.create_user(email="property-register-officer@example.com")
@@ -2457,7 +2700,10 @@ class UserAccessTests(TestCase):
             fixed_amount=Decimal("300.00"),
         )
 
-        def uploads():
+        def uploads(include_opening_deposits=True, opening_security_amount="11000"):
+            opening_security, opening_utility = (
+                (opening_security_amount, "250") if include_opening_deposits else ("", "")
+            )
             return [
                 SimpleUploadedFile(
                     "units.csv",
@@ -2473,11 +2719,12 @@ class UserAccessTests(TestCase):
                     "tenancies.csv",
                     (
                         "unit_code,tenant_name,tenant_phone,tenant_email,tenant_id_number,tenant_kra_pin,"
-                        "tenancy_start_date,expected_move_out_date,opening_arrears,arrears_as_of\n"
-                        "LM-01,Ledger Tenant,254712345680,ledger.tenant@example.com,ID-LM-1,A012345678Z,"
-                        "2025-01-01,,8000,2026-10-31\n"
+                        "tenancy_start_date,expected_move_out_date,opening_arrears,arrears_as_of,"
+                        "opening_security_deposit_balance,opening_utility_deposit_balance\n"
+                        f"LM-01,Ledger Tenant,254712345680,ledger.tenant@example.com,ID-LM-1,A012345678Z,"
+                        f"2025-01-01,,8000,2026-10-31,{opening_security},{opening_utility}\n"
                         "LM-02,Notice Tenant,254712345681,notice.tenant@example.com,ID-LM-2,,"
-                        "2025-01-01,2026-12-15,,\n"
+                        "2025-01-01,2026-12-15,,,,\n"
                     ).encode(),
                     content_type="text/csv",
                 ),
@@ -2598,7 +2845,7 @@ class UserAccessTests(TestCase):
             data={
                 "property_id": str(property_obj.pk),
                 "commit": "true",
-                "files": uploads(),
+                "files": uploads(False),
             },
         )
         self.assertEqual(committed.status_code, 200, committed.content)
@@ -2645,8 +2892,56 @@ class UserAccessTests(TestCase):
         deposit = DepositAccount.objects.get(tenancy=tenancy)
         self.assertEqual(deposit.target_amount, Decimal("13000.00"))
         self.assertEqual(deposit.balance, Decimal("0.00"))
-        self.assertFalse(Payment.objects.filter(tenant=tenancy.tenant).exists())
+        self.assertFalse(DepositEntry.objects.filter(account=deposit).exists())
         self.assertEqual(queue_sms.call_count, 2)
+
+        opening_balance_import = self.client.post(
+            "/api/v1/property-officer/imports",
+            data={
+                "property_id": str(property_obj.pk),
+                "commit": "true",
+                "files": uploads(),
+            },
+        )
+        self.assertEqual(opening_balance_import.status_code, 200, opening_balance_import.content)
+        self.assertEqual(opening_balance_import.json()["created"]["deposits"], 2)
+        deposit.refresh_from_db()
+        self.assertEqual(deposit.balance, Decimal("11250.00"))
+        opening_entries = DepositEntry.objects.filter(account=deposit).order_by("reference")
+        self.assertEqual(opening_entries.count(), 2)
+        self.assertEqual(
+            set(opening_entries.values_list("description", flat=True)),
+            {
+                "Legacy opening security deposit balance",
+                "Legacy opening utility deposit balance",
+            },
+        )
+
+        changed_opening_balance = self.client.post(
+            "/api/v1/property-officer/imports",
+            data={
+                "property_id": str(property_obj.pk),
+                "commit": "true",
+                "files": uploads(opening_security_amount="12000"),
+            },
+        )
+        self.assertEqual(changed_opening_balance.status_code, 400, changed_opening_balance.content)
+        deposit.refresh_from_db()
+        self.assertEqual(deposit.balance, Decimal("11250.00"))
+
+        repeated_opening_import = self.client.post(
+            "/api/v1/property-officer/imports",
+            data={
+                "property_id": str(property_obj.pk),
+                "commit": "true",
+                "files": uploads(),
+            },
+        )
+        self.assertEqual(repeated_opening_import.status_code, 200, repeated_opening_import.content)
+        self.assertEqual(repeated_opening_import.json()["created"]["deposits"], 0)
+        deposit.refresh_from_db()
+        self.assertEqual(deposit.balance, Decimal("11250.00"))
+        self.assertFalse(Payment.objects.filter(tenant=tenancy.tenant).exists())
 
     def test_property_scoped_import_rejects_unregistered_types_and_payment_sheets(self):
         officer = self.create_user(email="property-import-validation@example.com")
@@ -3869,6 +4164,12 @@ class UserAccessTests(TestCase):
                 "email": "landlord-email-retry@example.com",
                 "phone": "254712345602",
                 "id_or_registration_number": "LANDLORD-EMAIL-RETRY-1",
+                "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "mpesa_b2c",
+                    "phone": "254712345602",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -3905,6 +4206,14 @@ class UserAccessTests(TestCase):
                 "email": "landlord-email-fallback@example.com",
                 "phone": "254712345601",
                 "id_or_registration_number": "LANDLORD-EMAIL-FALLBACK-1",
+                "kra_pin": "A123456789B",
+                "payout_details": {
+                    "method": "bank_eft",
+                    "bank_name": "Test Bank",
+                    "account_name": "Email Fallback Landlord",
+                    "account_number": "1234567890",
+                    "verified": True,
+                },
             },
             content_type="application/json",
         )
@@ -6094,8 +6403,8 @@ class UserAccessTests(TestCase):
         )
         DepositAccount.objects.create(
             tenancy=tenancy,
-            target_amount=Decimal("1000.00"),
-            balance=Decimal("1000.00"),
+            target_amount=Decimal("2000.00"),
+            balance=Decimal("2000.00"),
         )
         invoice_start = today - timedelta(days=60)
         Invoice.objects.create(
@@ -6202,7 +6511,7 @@ class UserAccessTests(TestCase):
         self.client.force_login(manager)
         workflows = self.client.get("/api/v1/move-out-workflows")
         self.assertEqual(workflows.status_code, 200)
-        self.assertEqual(workflows.json()["eligible_tenancies"][0]["deposit_balance"], "1000.00")
+        self.assertEqual(workflows.json()["eligible_tenancies"][0]["deposit_balance"], "2000.00")
         with patch("users.views.timezone.localdate", return_value=move_out_date):
             submitted = self.client.post(
                 "/api/v1/move-out-settlements/create",
@@ -6221,20 +6530,20 @@ class UserAccessTests(TestCase):
         self.assertEqual(submitted.status_code, 201, submitted.content)
         settlement = submitted.json()["settlement"]
         settlement_id = settlement["id"]
-        self.assertEqual(settlement["deposit_balance"], "1000.00")
+        self.assertEqual(settlement["deposit_balance"], "2000.00")
         self.assertEqual(settlement["arrears_amount"], "500.00")
         self.assertEqual(settlement["utility_amount"], "200.00")
         self.assertEqual(settlement["damages_amount"], "600.00")
-        self.assertEqual(settlement["deduction_from_deposit"], "1000.00")
-        self.assertEqual(settlement["refund_amount"], "0.00")
-        self.assertEqual(settlement["shortfall_amount"], "300.00")
+        self.assertEqual(settlement["deduction_from_deposit"], "1300.00")
+        self.assertEqual(settlement["refund_amount"], "700.00")
+        self.assertEqual(settlement["shortfall_amount"], "0.00")
         self.assertEqual(tenancy.__class__.objects.get(pk=tenancy.pk).status, Tenancy.STATUS_ACTIVE)
         self.assertEqual(Unit.objects.get(pk=unit.pk).status, Unit.STATUS_DEPOSIT_PENDING)
         self.client.force_login(tenant_user)
         tenant_tracker = self.client.get("/api/v1/tenant/dashboard")
         self.assertEqual(tenant_tracker.status_code, 200)
         tracker_entry = tenant_tracker.json()["move_out_settlements"][0]
-        self.assertEqual(tracker_entry["shortfall_amount"], "300.00")
+        self.assertEqual(tracker_entry["shortfall_amount"], "0.00")
         inspection.refresh_from_db()
         self.assertIsNone(inspection.closing_utility_invoice_id)
         self.assertFalse(
@@ -6254,7 +6563,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/v1/move-out-settlements/{settlement_id}/decision",
-                data={"action": "approve"},
+                data={"action": "approve", "review_note": "Unauthorized director decision."},
                 content_type="application/json",
             ).status_code,
             403,
@@ -6263,12 +6572,33 @@ class UserAccessTests(TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/v1/move-out-settlements/{settlement_id}/decision",
-                data={"action": "approve"},
+                data={"action": "approve", "review_note": "Unauthorized superuser decision."},
                 content_type="application/json",
             ).status_code,
             403,
         )
         self.client.force_login(approver)
+        approver.groups.add(Group.objects.get(name="Tenant (portal)"))
+        tenant.portal_user = approver
+        tenant.save(update_fields=["portal_user", "updated_at"])
+        self_interest_queue = self.client.get("/api/v1/manager/approvals")
+        self.assertEqual(self_interest_queue.status_code, 200, self_interest_queue.content)
+        settlement_row = next(
+            row for row in self_interest_queue.json()["move_out_refunds"]
+            if row["id"] == settlement_id
+        )
+        self.assertFalse(settlement_row["can_review"])
+        tenant_self_decision = self.client.post(
+            f"/api/v1/move-out-settlements/{settlement_id}/decision",
+            data={
+                "action": "approve",
+                "review_note": "The manager is the tenant affected by this refund.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(tenant_self_decision.status_code, 403, tenant_self_decision.content)
+        tenant.portal_user = tenant_user
+        tenant.save(update_fields=["portal_user", "updated_at"])
         decision_url = f"/api/v1/move-out-settlements/{settlement_id}/decision"
         self.assertEqual(
             self.client.post(
@@ -6306,7 +6636,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(
             self.client.post(
                 decision_url,
-                data={"action": "approve"},
+                data={"action": "approve", "review_note": "Reviewed refund calculation."},
                 content_type="application/json",
             ).status_code,
             403,
@@ -6328,7 +6658,7 @@ class UserAccessTests(TestCase):
         self.client.force_login(approver)
         changed_balance = self.client.post(
             decision_url,
-            data={"action": "approve"},
+            data={"action": "approve", "review_note": "Reviewed updated refund calculation."},
             content_type="application/json",
         )
         self.assertEqual(changed_balance.status_code, 409)
@@ -6357,26 +6687,50 @@ class UserAccessTests(TestCase):
         self.client.force_login(approver)
         approved = self.client.post(
             f"/api/v1/move-out-settlements/{settlement_id}/decision",
-            data={"action": "approve"},
+            data={"action": "approve", "review_note": "Reviewed final refund calculation."},
             content_type="application/json",
         )
         self.assertEqual(approved.status_code, 200)
+        move_out_invoice = MoveOutRefundInvoice.objects.get(settlement_id=settlement_id)
+        self.assertEqual(move_out_invoice.status, MoveOutRefundInvoice.STATUS_ISSUED)
+        self.assertEqual(move_out_invoice.refund_amount, Decimal("900.00"))
         self.client.force_login(finance)
         with patch("users.views.timezone.localdate", return_value=move_out_date):
             paid = self.client.post(
                 f"/api/v1/move-out-settlements/{settlement_id}/payout",
-                data={"payout_date": move_out_date.isoformat()},
+                data={
+                    "payout_date": move_out_date.isoformat(),
+                    "payout_reference": "MOVEOUT-REF-001",
+                },
                 content_type="application/json",
             )
-        self.assertEqual(paid.status_code, 200)
+        self.assertEqual(paid.status_code, 200, paid.content)
         self.assertEqual(paid.json()["settlement"]["status"], MoveOutSettlement.STATUS_PAID)
+        move_out_invoice.refresh_from_db()
+        self.assertEqual(move_out_invoice.status, MoveOutRefundInvoice.STATUS_PAID)
+        self.assertEqual(move_out_invoice.payout_reference, "MOVEOUT-REF-001")
         self.assertEqual(DepositAccount.objects.get(tenancy=tenancy).balance, Decimal("0.00"))
+        refund_payable = DepositRefundPayable.objects.get(settlement_id=settlement_id)
+        self.assertEqual(refund_payable.status, "paid")
+        self.assertEqual(refund_payable.payout_reference, "MOVEOUT-REF-001")
+        move_out_entry = JournalEntry.objects.get(
+            origin_type="move_out_settlement",
+            origin_id=str(settlement_id),
+        )
+        self.assertEqual(
+            move_out_entry.lines.aggregate(total=Sum("debit"))["total"],
+            move_out_entry.lines.aggregate(total=Sum("credit"))["total"],
+        )
+        self.assertEqual(
+            set(move_out_entry.lines.values_list("account__code", flat=True)),
+            {"1000", "2000", "2100"},
+        )
         self.assertEqual(
             DepositEntry.objects.filter(
                 account__tenancy=tenancy,
                 entry_type=DepositEntry.TYPE_DEDUCTION,
             ).values_list("amount", flat=True).get(),
-            Decimal("1000.00"),
+            Decimal("1100.00"),
         )
         self.assertEqual(Unit.objects.get(pk=unit.pk).status, Unit.STATUS_VACANT)
         self.assertEqual(
@@ -6608,7 +6962,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/v1/move-out-settlements/{settlement_id}/decision",
-                data={"action": "approve"},
+                data={"action": "approve", "review_note": "Reviewed the completed move-out settlement."},
                 content_type="application/json",
             ).status_code,
             200,
@@ -7049,6 +7403,107 @@ class UserAccessTests(TestCase):
                 entity="PropertyExpense",
             ).exists()
         )
+
+    def test_property_expense_requires_receipt_and_records_payment(self):
+        manager = self.create_user(email="expense-reviewer@example.com", phone="254712345690")
+        manager.groups.add(Group.objects.get(name="Branch Manager"))
+        manager.profile.branches.add(self.nairobi)
+        caretaker = self.create_user(email="expense-submit@example.com", phone="254712345691")
+        caretaker.groups.add(Group.objects.get(name="Caretaker"))
+        caretaker.profile.branches.add(self.nairobi)
+        accountant = self.create_user(email="expense-accountant@example.com", phone="254712345692")
+        accountant.groups.add(Group.objects.get(name="Accountant"))
+        accountant.profile.branches.add(self.nairobi)
+        landlord = Landlord.objects.create(
+            branch=self.nairobi,
+            name="Expense Workflow Landlord",
+            id_or_registration_number="EWL-001",
+            phone="254712345693",
+        )
+        property_obj = Property.objects.create(
+            branch=self.nairobi,
+            landlord=landlord,
+            name="Expense Workflow Property",
+            property_type="Apartment",
+            location="Nairobi",
+        )
+        PropertyCaretakerAssignment.objects.create(
+            property=property_obj,
+            caretaker=caretaker,
+            assigned_by=manager,
+        )
+        self.client.force_login(caretaker)
+        created = self.client.post(
+            "/api/v1/property-expenses/create",
+            data={
+                "property_id": property_obj.pk,
+                "category": "Repairs",
+                "description": "Plumbing repair",
+                "amount": "2500.00",
+                "effective_from": "2026-11-01",
+                "expense_period": "2026-12-01",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 201)
+        expense_id = created.json()["expense"]["id"]
+        self.assertEqual(
+            PropertyExpense.objects.get(pk=expense_id).expense_period,
+            date(2026, 12, 1),
+        )
+
+        self.client.force_login(manager)
+        approval_url = f"/api/v1/property-expenses/{expense_id}/approval"
+        invalid_approval = self.client.post(
+            approval_url,
+            data={"approved": "yes"},
+            content_type="application/json",
+        )
+        self.assertEqual(invalid_approval.status_code, 400)
+        approval_without_receipt = self.client.post(
+            approval_url,
+            data={"approved": True},
+            content_type="application/json",
+        )
+        self.assertEqual(approval_without_receipt.status_code, 409)
+
+        receipt = SimpleUploadedFile(
+            "receipt.pdf",
+            b"%PDF-1.7 expense receipt",
+            content_type="application/pdf",
+        )
+        with patch("users.views.upload_private_object") as store_receipt:
+            attached = self.client.post(
+                f"/api/v1/property-expenses/{expense_id}/receipt",
+                data={"receipt": receipt},
+            )
+        self.assertEqual(attached.status_code, 200)
+        self.assertTrue(attached.json()["expense"]["receipt_available"])
+        store_receipt.assert_called_once()
+        with patch("users.views.read_private_object", return_value=b"%PDF-1.7 expense receipt"):
+            retrieved = self.client.get(
+                f"/api/v1/property-expenses/{expense_id}/receipt/view"
+            )
+        self.assertEqual(retrieved.status_code, 200)
+        self.assertEqual(retrieved["Content-Type"], "application/pdf")
+
+        approved = self.client.post(
+            approval_url,
+            data={"approved": True},
+            content_type="application/json",
+        )
+        self.assertEqual(approved.status_code, 200)
+        self.client.force_login(accountant)
+        payment_url = f"/api/v1/property-expenses/{expense_id}/payment"
+        paid = self.client.post(
+            payment_url,
+            data={"payment_reference": "BANK-EXP-001"},
+            content_type="application/json",
+        )
+        self.assertEqual(paid.status_code, 200)
+        expense = PropertyExpense.objects.get(pk=expense_id)
+        self.assertEqual(expense.status, PropertyExpense.STATUS_PAID)
+        self.assertIsNotNone(expense.journal_entry_id)
 
     def test_announcements_are_published_and_tenant_scoped(self):
         manager = self.create_user(email="announcement-manager@example.com", phone="254712345602")
@@ -7519,6 +7974,7 @@ class UserAccessTests(TestCase):
                 "agency_id": self.nairobi.agency_id,
                 "branch_id": self.nairobi.pk,
                 "decision": "approved",
+                "reason": "Verified the waiver request and supporting evidence.",
             },
             content_type="application/json",
         )
@@ -7605,7 +8061,39 @@ class UserAccessTests(TestCase):
             data={"decision": "approved"},
             content_type="application/json",
         )
-        self.assertEqual(decision.status_code, 403, decision.content)
+        self.assertEqual(decision.status_code, 400, decision.content)
+        manager.groups.add(Group.objects.get(name="Tenant (portal)"))
+        tenancies[1].tenant.portal_user = manager
+        tenancies[1].tenant.save(update_fields=["portal_user", "updated_at"])
+        self_review_queue = self.client.get("/api/v1/manager/approvals")
+        self.assertEqual(self_review_queue.status_code, 200, self_review_queue.content)
+        waiver_row = next(
+            row for row in self_review_queue.json()["waivers"]
+            if row["id"] == waiver.pk
+        )
+        self.assertFalse(waiver_row["can_review"])
+        tenant_self_review = self.client.post(
+            f"/api/v1/property-officer/billing/waivers/{waiver.pk}",
+            data={
+                "decision": "approved",
+                "reason": "The manager is the tenant affected by this waiver.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(tenant_self_review.status_code, 403, tenant_self_review.content)
+        waiver.requested_by = manager
+        waiver.save(update_fields=["requested_by"])
+        self_review = self.client.post(
+            f"/api/v1/property-officer/billing/waivers/{waiver.pk}",
+            data={
+                "decision": "approved",
+                "reason": "Attempted self-review must be rejected.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(self_review.status_code, 403, self_review.content)
+        waiver.requested_by = officer
+        waiver.save(update_fields=["requested_by"])
         invoice.status = Invoice.STATUS_ISSUED
         invoice.save(update_fields=["status", "issued_at", "updated_at"])
         self.client.force_login(director)
@@ -7619,12 +8107,22 @@ class UserAccessTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(out_of_scope_decision.status_code, 404)
+        reviewer = self.create_user(
+            email="billing-wizard-reviewer@example.com",
+            phone="254712341106",
+        )
+        reviewer_membership, _ = AgencyMembership.objects.get_or_create(
+            profile=reviewer.profile,
+            agency=self.nairobi.agency,
+        )
+        reviewer_membership.roles.add(Group.objects.get(name="Branch Manager"))
+        reviewer_membership.branches.add(self.nairobi)
+        self.client.force_login(reviewer)
         decision = self.client.post(
             f"/api/v1/property-officer/billing/waivers/{waiver.pk}",
             data={
-                "agency_id": self.nairobi.agency_id,
-                "branch_id": self.nairobi.pk,
                 "decision": "approved",
+                "reason": "Verified the waiver request and supporting evidence.",
             },
             content_type="application/json",
         )
@@ -8891,6 +9389,97 @@ class UserAccessTests(TestCase):
         self.assertEqual(allocated.json()["payment"]["tenant_id"], tenant.pk)
         self.assertEqual(Receipt.objects.get(payment_id=payment.json()["payment"]["id"]).amount, Decimal("1000.00"))
 
+    def test_accountant_can_match_only_payments_and_invoices_in_their_branch_scope(self):
+        user = self.create_user(email="accountant-matching@example.com")
+        user.groups.add(Group.objects.get(name="Accountant"))
+        user.profile.branches.add(self.nairobi)
+        self.client.force_login(user)
+
+        property_obj = Property.objects.create(
+            branch=self.nairobi,
+            name="Accountant Matching Property",
+            property_type="Apartment",
+            location="Kilimani",
+        )
+        unit = Unit.objects.create(property=property_obj, code="AM-001", unit_type="Studio")
+        UnitCharge.objects.create(
+            unit=unit,
+            charge_type=UnitCharge.CHARGE_RENT,
+            charge_code="rent",
+            name="Monthly rent",
+            amount="1200.00",
+            effective_from=date(2026, 1, 1),
+        )
+        tenant = Tenant.objects.create(
+            branch=self.nairobi,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Accountant Matching Tenant",
+            national_id_or_passport="ID-ACCOUNTANT-MATCH",
+            phone="254712345690",
+        )
+        tenancy = Tenancy.objects.create(
+            unit=unit,
+            tenant=tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=date(2026, 1, 1),
+            due_day=1,
+        )
+        invoice_response = self.client.post(
+            f"/api/v1/tenancies/{tenancy.pk}/invoices/create",
+            data={"period_start": "2026-01-01", "period_end": "2026-01-31"},
+            content_type="application/json",
+        )
+        self.assertEqual(invoice_response.status_code, 201)
+        invoice_id = invoice_response.json()["invoice"]["id"]
+        payment = Payment.objects.create(
+            tenant=tenant,
+            amount="1200.00",
+            reference="ACCOUNTANT-MATCH-1",
+            source=Payment.SOURCE_MPESA,
+            received_at=timezone.now(),
+            status=Payment.STATUS_UNMATCHED,
+        )
+
+        candidates = self.client.get(
+            f"/api/v1/payments/allocation-candidates?payment_id={payment.pk}"
+        )
+        self.assertEqual(candidates.status_code, 200)
+        self.assertEqual([item["id"] for item in candidates.json()["invoices"]], [invoice_id])
+        allocated = self.client.post(
+            f"/api/v1/payments/{payment.pk}/allocate",
+            data={"invoice_id": invoice_id, "amount": "1200.00"},
+            content_type="application/json",
+        )
+        self.assertEqual(allocated.status_code, 200)
+        self.assertEqual(allocated.json()["payment"]["status"], Payment.STATUS_ALLOCATED)
+
+        outside_tenant = Tenant.objects.create(
+            branch=self.nakuru,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Outside Scope Tenant",
+            national_id_or_passport="ID-OUTSIDE-ACCOUNTANT-MATCH",
+            phone="254712345691",
+        )
+        outside_payment = Payment.objects.create(
+            tenant=outside_tenant,
+            amount="500.00",
+            reference="OUTSIDE-ACCOUNTANT-MATCH",
+            source=Payment.SOURCE_MPESA,
+            received_at=timezone.now(),
+            status=Payment.STATUS_UNMATCHED,
+        )
+        queue = self.client.get("/api/v1/payments/unmatched")
+        self.assertEqual(queue.status_code, 200)
+        self.assertEqual(queue.json()["payments"], [])
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/payments/{outside_payment.pk}/allocate",
+                data={"invoice_id": invoice_id, "amount": "500.00"},
+                content_type="application/json",
+            ).status_code,
+            404,
+        )
+
     def test_bank_statement_import_validates_rows_and_reports_reconciliation(self):
         user = self.create_user(email="bank-accountant@example.com")
         user.groups.add(Group.objects.get(name="Accountant"))
@@ -8921,6 +9510,44 @@ class UserAccessTests(TestCase):
         self.assertEqual(report.status_code, 200)
         self.assertEqual(report.json()["row_counts"]["invalid"], 1)
         self.assertEqual(report.json()["totals"]["valid_amount"], "1500.00")
+
+        mt940 = SimpleUploadedFile(
+            "statement.mt940",
+            (
+                b"{1:F01BANKBEBBAXXX0000000000}{2:I940BANKBEBBXXXXN}{4:\n"
+                b":20:MT940-TEST\n"
+                b":25:123456789\n"
+                b":61:2602010201C1500,00NTRFNONREF//BANK-CR-1\n"
+                b":86:Tenant payment 0712345678\n"
+                b":61:2602020201D120,00NTRFNONREF//BANK-DR-1\n"
+                b":62F:C260202KES1500,00\n"
+                b"-}\n"
+            ),
+            content_type="text/plain",
+        )
+        mt940_response = self.client.post(
+            "/api/v1/bank-statements/import",
+            data={"file": mt940},
+        )
+        self.assertEqual(mt940_response.status_code, 201)
+        mt940_statement = BankStatementImport.objects.get(
+            pk=mt940_response.json()["statement"]["id"]
+        )
+        self.assertEqual(mt940_statement.valid_rows, 1)
+        self.assertEqual(mt940_statement.invalid_rows, 1)
+        credit = BankStatementRow.objects.get(
+            statement=mt940_statement,
+            reference="BANK-CR-1",
+        )
+        debit = BankStatementRow.objects.get(
+            statement=mt940_statement,
+            reference="BANK-DR-1",
+        )
+        self.assertEqual(credit.amount, Decimal("1500.00"))
+        self.assertEqual(credit.account_reference, "Tenant payment 0712345678")
+        self.assertEqual(credit.payer_phone, "254712345678")
+        self.assertEqual(debit.amount, Decimal("-120.00"))
+        self.assertEqual(debit.status, BankStatementRow.STATUS_INVALID)
 
     def test_cash_and_cheque_payments_are_authorized_receipted_and_reported(self):
         user = self.create_user(email="cashier-manager@example.com")
@@ -9907,7 +10534,7 @@ class UserAccessTests(TestCase):
         }
         self.assertEqual(charges[UnitCharge.CHARGE_RENT], Decimal("16000.00"))
         self.assertEqual(charges[UnitCharge.CHARGE_DEPOSIT], Decimal("31000.00"))
-        self.assertNotIn(UnitCharge.CHARGE_RECURRING, charges)
+        self.assertEqual(charges[UnitCharge.CHARGE_RECURRING], Decimal("1500.00"))
         self.assertEqual(MoveInChecklistItem.objects.filter(package=package).count(), 5)
 
         duplicate = self.client.post(
@@ -9937,6 +10564,7 @@ class UserAccessTests(TestCase):
         user = self.create_user(phone="254712345681")
         user.groups.add(Group.objects.get(name="Property Officer / Agent"))
         user.groups.add(Group.objects.get(name="Branch Manager"))
+        user.groups.add(Group.objects.get(name="Accountant"))
         user.profile.branches.add(self.nairobi)
         self.client.force_login(user)
         property_obj = Property.objects.create(
@@ -10069,6 +10697,12 @@ class UserAccessTests(TestCase):
         unit.refresh_from_db()
         self.assertEqual(unit.status, Unit.STATUS_BOOKED)
         self.client.force_login(user)
+        receipt_download = self.client.get(
+            f"/api/v1/accountant/payments/{payment_id}/receipt"
+        )
+        self.assertEqual(receipt_download.status_code, 200, receipt_download.content)
+        self.assertEqual(receipt_download["Content-Type"], "application/pdf")
+        self.assertTrue(receipt_download.content.startswith(b"%PDF-1.4"))
 
         duplicate = self.client.post(
             f"/api/v1/tenancies/{tenancy.pk}/move-in-invoice",
@@ -10465,10 +11099,12 @@ class UserAccessTests(TestCase):
                 "national_id_or_passport": "ID-BLACKLISTED",
                 "phone": "254712345695",
                 "is_blacklisted": True,
+                "blacklist_reason": "Repeated documented damage.",
             },
             content_type="application/json",
         )
         self.assertEqual(blacklisted.status_code, 400)
+        self.assertFalse(Tenant.objects.filter(name="Blacklisted Tenant").exists())
 
         hidden = Tenant.objects.create(
             branch=self.nakuru,
@@ -10478,6 +11114,208 @@ class UserAccessTests(TestCase):
             phone="254712345696",
         )
         self.assertEqual(self.client.get(f"/api/v1/tenants/{hidden.pk}").status_code, 404)
+
+    def test_tenant_blacklist_requires_branch_manager_review(self):
+        officer = self.create_user(
+            email="blacklist-officer@example.com",
+            phone="254712345697",
+        )
+        officer.groups.add(Group.objects.get(name="Property Officer / Agent"))
+        officer.profile.branches.add(self.nairobi)
+        tenant = Tenant.objects.create(
+            branch=self.nairobi,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Former Tenant for Review",
+            national_id_or_passport="ID-BLACKLIST-REVIEW",
+            phone="254712345698",
+        )
+
+        property_obj = Property.objects.create(
+            branch=self.nairobi,
+            name="Blacklist Review Property",
+            property_type="Apartment",
+            location="Nairobi",
+        )
+        active_unit = Unit.objects.create(
+            property=property_obj,
+            code="BL-001",
+            unit_type="Studio",
+        )
+        active_tenant = Tenant.objects.create(
+            branch=self.nairobi,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Active Tenant for Review",
+            national_id_or_passport="ID-ACTIVE-BLACKLIST-REVIEW",
+            phone="254712345699",
+        )
+        Tenancy.objects.create(
+            unit=active_unit,
+            tenant=active_tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=timezone.localdate(),
+        )
+
+        self.client.force_login(officer)
+        active_review = self.client.post(
+            f"/api/v1/tenants/{active_tenant.pk}/blacklist-reviews",
+            data={
+                "reason": "Repeated arrears.",
+                "evidence_summary": "Account ledger shows three unpaid monthly invoices.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(active_review.status_code, 409, active_review.content)
+        self.assertFalse(TenantBlacklistReview.objects.exists())
+
+        request_response = self.client.post(
+            f"/api/v1/tenants/{tenant.pk}/blacklist-reviews",
+            data={
+                "reason": "Repeated arrears and property damage.",
+                "evidence_summary": "Ledger records three unpaid invoices; exit inspection records a damaged door.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(request_response.status_code, 201, request_response.content)
+        review = TenantBlacklistReview.objects.get(pk=request_response.json()["review"]["id"])
+        self.assertFalse(tenant.is_blacklisted)
+
+        tenant_manager = self.create_user(
+            email="blacklist-tenant-manager@example.com",
+            phone="254712345700",
+        )
+        tenant_manager.groups.add(Group.objects.get(name="Tenant (portal)"))
+        manager_membership, _ = AgencyMembership.objects.get_or_create(
+            profile=tenant_manager.profile,
+            agency=self.nairobi.agency,
+        )
+        manager_membership.roles.add(Group.objects.get(name="Branch Manager"))
+        manager_membership.branches.add(self.nairobi)
+        tenant.portal_user = tenant_manager
+        tenant.save(update_fields=["portal_user", "updated_at"])
+
+        self.client.force_login(tenant_manager)
+        queue = self.client.get("/api/v1/manager/approvals")
+        self.assertEqual(queue.status_code, 200, queue.content)
+        self.assertFalse(queue.json()["blacklist_reviews"][0]["can_review"])
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/manager/tenant-blacklist-reviews/{review.pk}/decision",
+                data={"decision": "approved", "reason": "Tenant identity conflict."},
+                content_type="application/json",
+            ).status_code,
+            403,
+        )
+
+        reviewer = self.create_user(
+            email="blacklist-independent-manager@example.com",
+            phone="254712345701",
+        )
+        reviewer_membership, _ = AgencyMembership.objects.get_or_create(
+            profile=reviewer.profile,
+            agency=self.nairobi.agency,
+        )
+        reviewer_membership.roles.add(Group.objects.get(name="Branch Manager"))
+        reviewer_membership.branches.add(self.nairobi)
+        self.client.force_login(reviewer)
+        approved = self.client.post(
+            f"/api/v1/manager/tenant-blacklist-reviews/{review.pk}/decision",
+            data={
+                "decision": "approved",
+                "reason": "Reviewed the documented payment and exit inspection history.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(approved.status_code, 200, approved.content)
+        tenant.refresh_from_db()
+        review.refresh_from_db()
+        self.assertTrue(tenant.is_blacklisted)
+        self.assertEqual(tenant.blacklist_reason, review.reason)
+        self.assertEqual(review.reviewed_by_id, reviewer.pk)
+        self.assertEqual(review.status, TenantBlacklistReview.STATUS_APPROVED)
+        review_audit = AuditLog.objects.get(
+            action="tenant_blacklist_review.approved",
+            entity="TenantBlacklistReview",
+            user=reviewer,
+        )
+        self.assertEqual(review_audit.old_values["status"], TenantBlacklistReview.STATUS_PENDING)
+        self.assertEqual(review_audit.new_values["status"], TenantBlacklistReview.STATUS_APPROVED)
+        self.assertIn("Reviewed", review_audit.new_values["decision_reason"])
+
+    def test_manager_cannot_review_agreement_terms_for_their_own_landlord_property(self):
+        manager, property_obj = self.create_portal_landlord(
+            email="agreement-owner-manager@example.com"
+        )
+        manager_membership, _ = AgencyMembership.objects.get_or_create(
+            profile=manager.profile,
+            agency=self.nairobi.agency,
+        )
+        manager_membership.roles.add(Group.objects.get(name="Branch Manager"))
+        manager_membership.branches.add(self.nairobi)
+        agreement = ManagementAgreement.objects.create(
+            landlord=property_obj.landlord,
+            property=property_obj,
+            effective_from=timezone.localdate(),
+            commission_model="percentage",
+            commission_rate=Decimal("10.00"),
+        )
+        officer = self.create_user(
+            email="agreement-terms-officer@example.com",
+            phone="254712345702",
+        )
+        officer_membership, _ = AgencyMembership.objects.get_or_create(
+            profile=officer.profile,
+            agency=self.nairobi.agency,
+        )
+        officer_membership.roles.add(Group.objects.get(name="Property Officer / Agent"))
+        officer_membership.branches.add(self.nairobi)
+        next_month = (
+            (timezone.localdate().replace(day=28) + timedelta(days=4))
+            .replace(day=1)
+        )
+
+        self.client.force_login(officer)
+        proposal = self.client.post(
+            f"/api/v1/landlords/{property_obj.landlord_id}/agreements/{agreement.pk}/versions",
+            data={"effective_from": next_month.isoformat(), "terms": {}},
+            content_type="application/json",
+        )
+        self.assertEqual(proposal.status_code, 201, proposal.content)
+        version_id = proposal.json()["version"]["id"]
+
+        self.client.force_login(manager)
+        approvals = self.client.get("/api/v1/manager/agreement-term-approvals")
+        self.assertEqual(approvals.status_code, 200, approvals.content)
+        self.assertFalse(approvals.json()["versions"][0]["can_review"])
+        self_approval = self.client.post(
+            f"/api/v1/manager/agreement-term-versions/{version_id}/decision",
+            data={
+                "action": "approve",
+                "reason": "The manager owns the affected property.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(self_approval.status_code, 403, self_approval.content)
+
+        reviewer = self.create_user(
+            email="agreement-independent-manager@example.com",
+            phone="254712345703",
+        )
+        reviewer_membership, _ = AgencyMembership.objects.get_or_create(
+            profile=reviewer.profile,
+            agency=self.nairobi.agency,
+        )
+        reviewer_membership.roles.add(Group.objects.get(name="Branch Manager"))
+        reviewer_membership.branches.add(self.nairobi)
+        self.client.force_login(reviewer)
+        approved = self.client.post(
+            f"/api/v1/manager/agreement-term-versions/{version_id}/decision",
+            data={
+                "action": "approve",
+                "reason": "Reviewed the proposed agreement terms.",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(approved.status_code, 200, approved.content)
 
     def test_super_admin_can_view_audit_log_without_mutation_permissions(self):
         user = self.create_user()
@@ -12329,6 +13167,7 @@ class UserAccessTests(TestCase):
             period_end=today,
             revision=1,
             statement_snapshot={
+                "mri_filing_mode": "withheld",
                 "summary": {
                     "collected_invoice_allocations": "9000.00",
                     "commission": "900.00",
@@ -12338,6 +13177,17 @@ class UserAccessTests(TestCase):
                 },
                 "commission_status": "configured",
                 "tax_status": "configured",
+                "properties": [
+                    {
+                        "property_id": property_obj.pk,
+                        "property_name": property_obj.name,
+                        "property_classification": "residential",
+                        "base_rent_collected": "10000.00",
+                        "mri_due": "750.00",
+                        "mri_withheld": "750.00",
+                        "mri_mode": "withheld",
+                    }
+                ],
             },
             collected_amount=Decimal("9000.00"),
             commission_amount=Decimal("900.00"),
@@ -12382,6 +13232,14 @@ class UserAccessTests(TestCase):
         self.assertEqual(statement["commission_status"], "configured")
         self.assertEqual(statement["tax_status"], "configured")
         self.assertEqual(len(statement["properties"]), 1)
+        self.assertEqual(
+            statement["property_options"][0]["branch_id"],
+            property_obj.branch_id,
+        )
+        self.assertIn(
+            {"id": property_obj.branch_id, "name": property_obj.branch.name},
+            statement["branch_options"],
+        )
 
         property_filtered = self.client.get(
             f"/api/v1/landlord/statements{query}&property_id={property_obj.pk}"
@@ -12398,19 +13256,97 @@ class UserAccessTests(TestCase):
             ).status_code,
             404,
         )
+        nakuru_property = Property.objects.create(
+            branch=self.nakuru,
+            landlord=property_obj.landlord,
+            name="Nakuru portfolio property",
+            property_type="residential",
+            location="Nakuru",
+        )
+        nakuru_unit = Unit.objects.create(
+            property=nakuru_property,
+            code="STATEMENT-NAKURU-1",
+            unit_type="Studio",
+            status=Unit.STATUS_OCCUPIED,
+        )
+        nakuru_tenant = Tenant.objects.create(
+            branch=self.nakuru,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Nakuru Statement Tenant",
+            national_id_or_passport="ID-STATEMENT-NAKURU",
+            phone="254712345673",
+        )
+        nakuru_tenancy = Tenancy.objects.create(
+            unit=nakuru_unit,
+            tenant=nakuru_tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=period_start,
+            due_day=1,
+        )
+        DepositAccount.objects.create(
+            tenancy=nakuru_tenancy,
+            target_amount=Decimal("5000.00"),
+            balance=Decimal("4000.00"),
+        )
+        branch_filtered = self.client.get(
+            f"/api/v1/landlord/statements{query}&branch_id={self.nakuru.pk}"
+        )
+        self.assertEqual(branch_filtered.status_code, 200, branch_filtered.content)
+        self.assertEqual(branch_filtered.json()["branch_id"], self.nakuru.pk)
+        self.assertEqual(
+            [row["property"] for row in branch_filtered.json()["properties"]],
+            ["Nakuru portfolio property"],
+        )
+        self.assertEqual(branch_filtered.json()["trust_deposits_total"], "4000.00")
+        commercial_property = Property.objects.create(
+            branch=self.nairobi,
+            landlord=property_obj.landlord,
+            name="Commercial portfolio property",
+            property_type="commercial",
+            tax_classification=Property.TAX_CLASSIFICATION_COMMERCIAL,
+            location="Nairobi",
+        )
+        remittance = LandlordRemittance.objects.get(
+            landlord=property_obj.landlord,
+            payout_reference="STATEMENT-PAID-REF",
+        )
+        remittance.statement_snapshot["properties"].append(
+            {
+                "property_id": commercial_property.pk,
+                "property_name": commercial_property.name,
+                "property_classification": "commercial",
+                "base_rent_collected": "8000.00",
+                "mri_due": "0.00",
+                "mri_withheld": "0.00",
+                "mri_mode": "exempt_commercial",
+            }
+        )
+        remittance.save(update_fields=["statement_snapshot"])
         annual_mri = self.client.get(
-            f"/api/v1/landlord/statements?report=annual_mri&year={today.year}&format=csv&property_id={property_obj.pk}"
+            f"/api/v1/landlord/statements?report=annual_mri&year={today.year}&format=csv"
         )
         self.assertEqual(annual_mri.status_code, 200)
         self.assertIn(f"landlord-mri-summary-{today.year}.csv", annual_mri["Content-Disposition"])
-        self.assertIn("annual_mri", annual_mri.content.decode())
-        self.assertIn("tax", annual_mri.content.decode())
+        annual_rows = list(csv.reader(StringIO(annual_mri.content.decode())))
+        self.assertEqual(annual_rows[0][0], "Landlord")
+        self.assertTrue(all(len(row) == len(annual_rows[0]) for row in annual_rows))
+        self.assertEqual(
+            sum(row[4] == property_obj.name for row in annual_rows[1:]),
+            1,
+        )
+        self.assertIn("MRI withheld by agency", annual_rows[0][8])
+        self.assertIn("10000.00", annual_mri.content.decode())
+        self.assertIn("750.00", annual_mri.content.decode())
+        self.assertNotIn("Commercial portfolio property", annual_mri.content.decode())
 
         exported = self.client.get(f"/api/v1/landlord/statements{query}&format=csv")
         self.assertEqual(exported.status_code, 200)
         self.assertEqual(exported["Content-Type"], "text/csv; charset=utf-8")
         self.assertIn("attachment; filename=", exported["Content-Disposition"])
         self.assertIn("collected_invoice_allocations", exported.content.decode())
+        statement_rows = list(csv.reader(StringIO(exported.content.decode())))
+        self.assertEqual(statement_rows[0][0], "Record type")
+        self.assertTrue(all(len(row) == len(statement_rows[0]) for row in statement_rows))
         self.assertTrue(
             AuditLog.objects.filter(
                 user=landlord_user,
@@ -12426,6 +13362,84 @@ class UserAccessTests(TestCase):
                 new_values__landlord_id=property_obj.landlord_id,
             ).exists()
         )
+
+    def test_landlord_remittance_statement_pdf_is_private_and_audited(self):
+        landlord_user, property_obj = self.create_portal_landlord(
+            email="statement-pdf-landlord@example.com"
+        )
+        other_user, _ = self.create_portal_landlord(
+            email="statement-pdf-other@example.com"
+        )
+        today = timezone.localdate()
+        remittance = LandlordRemittance.objects.create(
+            landlord=property_obj.landlord,
+            period_start=today.replace(day=1),
+            period_end=today,
+            revision=1,
+            statement_snapshot={
+                "mri_filing_mode": "withheld",
+                "properties": [
+                    {
+                        "property_name": property_obj.name,
+                        "base_rent_collected": "10000.00",
+                        "commission_amount": "1000.00",
+                        "expenses_amount": "250.00",
+                        "mri_withheld": "500.00",
+                        "vat_amount": "160.00",
+                        "net_payout": "8090.00",
+                    }
+                ],
+            },
+            collected_amount=Decimal("10000.00"),
+            commission_amount=Decimal("1000.00"),
+            expenses_amount=Decimal("250.00"),
+            tax_amount=Decimal("660.00"),
+            net_payout=Decimal("8090.00"),
+            status=LandlordRemittance.STATUS_PAID,
+            prepared_by=landlord_user,
+            payout_reference="STATEMENT-PDF-REF",
+            payout_date=today,
+        )
+        missing_object = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+
+        self.client.force_login(landlord_user)
+        with (
+            patch("users.views.read_private_object", side_effect=missing_object),
+            patch("users.views.upload_private_object") as store_statement,
+        ):
+            response = self.client.get(
+                f"/api/v1/landlord/remittances/{remittance.pk}/statement.pdf"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertIn("attachment; filename=", response["Content-Disposition"])
+        self.assertTrue(response.content.startswith(b"%PDF-1.4"))
+        self.assertIn(b"MRI withheld by agency", response.content)
+        self.assertIn(b"STATEMENT-PDF-REF", response.content)
+        store_statement.assert_called_once()
+        self.assertTrue(
+            AuditLog.objects.filter(
+                user=landlord_user,
+                action="landlord_statement.pdf_downloaded",
+                entity="LandlordStatement",
+                new_values__remittance_id=remittance.pk,
+            ).exists()
+        )
+
+        self.client.force_login(other_user)
+        forbidden = self.client.get(
+            f"/api/v1/landlord/remittances/{remittance.pk}/statement.pdf"
+        )
+        self.assertEqual(forbidden.status_code, 404)
+
+        self.client.force_login(landlord_user)
+        remittance.status = LandlordRemittance.STATUS_AWAITING_APPROVAL
+        remittance.save(update_fields=["status"])
+        pending = self.client.get(
+            f"/api/v1/landlord/remittances/{remittance.pk}/statement.pdf"
+        )
+        self.assertEqual(pending.status_code, 404)
 
     def test_property_statement_does_not_allocate_fixed_landlord_fee(self):
         landlord_user, property_obj = self.create_portal_landlord(
@@ -12649,10 +13663,66 @@ class UserAccessTests(TestCase):
             "250.00",
         )
 
+        self_remittance_landlord = Landlord.objects.create(
+            branch=self.nairobi,
+            portal_user=approver,
+            name="Manager-Made Remittance",
+            id_or_registration_number="MANAGER-MADE-REMITTANCE",
+            phone="254712345629",
+        )
+        self_remittance = LandlordRemittance.objects.create(
+            landlord=self_remittance_landlord,
+            period_start=period_start,
+            period_end=today,
+            statement_snapshot={"items": []},
+            collected_amount=Decimal("1000.00"),
+            commission_amount=Decimal("100.00"),
+            expenses_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            net_payout=Decimal("900.00"),
+            prepared_by=preparer,
+        )
+        outside_landlord = Landlord.objects.create(
+            branch=self.nakuru,
+            name="Outside Branch Remittance",
+            id_or_registration_number="OUTSIDE-BRANCH-REMITTANCE",
+            phone="254712345630",
+        )
+        outside_remittance = LandlordRemittance.objects.create(
+            landlord=outside_landlord,
+            period_start=period_start,
+            period_end=today,
+            statement_snapshot={"items": []},
+            collected_amount=Decimal("1000.00"),
+            commission_amount=Decimal("100.00"),
+            expenses_amount=Decimal("0.00"),
+            tax_amount=Decimal("0.00"),
+            net_payout=Decimal("900.00"),
+            prepared_by=preparer,
+        )
+        self.client.force_login(approver)
+        approval_queue_response = self.client.get("/api/v1/manager/approvals")
+        self.assertEqual(approval_queue_response.status_code, 200, approval_queue_response.content)
+        queued_remittances = {
+            row["id"]: row for row in approval_queue_response.json()["remittance_runs"]
+        }
+        self.assertEqual(set(queued_remittances), {remittance.pk, self_remittance.pk})
+        self.assertTrue(queued_remittances[remittance.pk]["can_review"])
+        self.assertFalse(queued_remittances[self_remittance.pk]["can_review"])
+        self.assertNotIn(outside_remittance.pk, queued_remittances)
+
+        landlord_self_approval = self.client.post(
+            f"/api/v1/landlord/remittances/{self_remittance.pk}/decision",
+            data={"action": "approve", "review_note": "A landlord must not approve their own remittance."},
+            content_type="application/json",
+        )
+        self.assertEqual(landlord_self_approval.status_code, 403, landlord_self_approval.content)
+
+        self.client.force_login(preparer)
         self.assertEqual(
             self.client.post(
                 f"/api/v1/landlord/remittances/{remittance.pk}/decision",
-                data={"action": "approve"},
+                data={"action": "approve", "review_note": "Requester must not approve own remittance."},
                 content_type="application/json",
             ).status_code,
             403,
@@ -12661,7 +13731,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/v1/landlord/remittances/{remittance.pk}/decision",
-                data={"action": "approve"},
+                data={"action": "approve", "review_note": "Unauthorized accountant decision."},
                 content_type="application/json",
             ).status_code,
             403,
@@ -12669,7 +13739,7 @@ class UserAccessTests(TestCase):
         self.client.force_login(approver)
         decision_response = self.client.post(
             f"/api/v1/landlord/remittances/{remittance.pk}/decision",
-            data={"action": "approve"},
+            data={"action": "approve", "review_note": "Reviewed remittance calculation."},
             content_type="application/json",
         )
         self.assertEqual(decision_response.status_code, 200, decision_response.content)
@@ -12703,6 +13773,18 @@ class UserAccessTests(TestCase):
         self.assertEqual(payout_response.json()["remittance"]["status"], LandlordRemittance.STATUS_PAID)
         remittance.refresh_from_db()
         self.assertEqual(remittance.payout_recorded_by, finance)
+        remittance_entry = JournalEntry.objects.get(
+            origin_type="landlord_remittance",
+            origin_id=str(remittance.pk),
+        )
+        self.assertEqual(
+            remittance_entry.lines.aggregate(total=Sum("debit"))["total"],
+            remittance_entry.lines.aggregate(total=Sum("credit"))["total"],
+        )
+        self.assertEqual(
+            set(remittance_entry.lines.values_list("account__code", flat=True)),
+            {"1000", "2000"},
+        )
         self.assertTrue(
             AuditLog.objects.filter(
                 action="landlord_remittance.prepared",
@@ -12742,6 +13824,25 @@ class UserAccessTests(TestCase):
         )
         self.assertIn("maintenance_costs", statement_csv.content.decode())
         self.assertIn("Repair shared water pump", statement_csv.content.decode())
+        remittance.statement_snapshot = {
+            "properties": [
+                {
+                    "property_id": property_obj.pk,
+                    "property_name": property_obj.name,
+                    "base_rent_collected": "1000.00",
+                    "mri_withheld": "50.00",
+                    "vat_amount": "0.00",
+                }
+            ]
+        }
+        remittance.save(update_fields=["statement_snapshot"])
+        scheduled_style_history = self.client.get("/api/v1/landlord/remittances")
+        self.assertEqual(scheduled_style_history.status_code, 200)
+        scheduled_style_payload = scheduled_style_history.json()["remittances"][0]
+        self.assertEqual(scheduled_style_payload["branch_name"], self.nairobi.name)
+        self.assertEqual(scheduled_style_payload["summary"]["net_payout"], "500.00")
+        self.assertEqual(scheduled_style_payload["summary"]["tax"], "50.00")
+        self.assertEqual(scheduled_style_payload["properties"][0]["property_id"], property_obj.pk)
 
     def test_landlord_remittance_blocks_unconfigured_tax_and_duplicate_periods(self):
         preparer = self.create_user(
@@ -12818,7 +13919,7 @@ class UserAccessTests(TestCase):
         self.client.force_login(approver)
         zero_approval = self.client.post(
             f"/api/v1/landlord/remittances/{revised_id}/decision",
-            data={"action": "approve"},
+            data={"action": "approve", "review_note": "Verified no net payout is due."},
             content_type="application/json",
         )
         self.assertEqual(zero_approval.status_code, 200, zero_approval.content)
@@ -14263,6 +15364,171 @@ class UserAccessTests(TestCase):
         self.assertTrue(user.profile.onboarding_completed)
         self.assertTrue(user.profile.tutorial_completed)
 
+    def test_manager_dashboard_and_reports_use_live_branch_data(self):
+        manager = self.create_user(
+            email="manager-dashboard@example.com",
+            name="Branch Manager",
+            phone="254712340101",
+        )
+        manager.groups.add(Group.objects.get(name="Branch Manager"))
+        manager.profile.branches.add(self.nairobi)
+        self.client.force_login(manager)
+
+        property_obj = Property.objects.create(
+            branch=self.nairobi,
+            name="Manager Metrics Property",
+            property_type="Apartment",
+            location="Nairobi",
+        )
+        unit = Unit.objects.create(
+            property=property_obj,
+            code="MM-001",
+            unit_type="Studio",
+            status=Unit.STATUS_OCCUPIED,
+        )
+        tenant = Tenant.objects.create(
+            branch=self.nairobi,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Metrics Tenant",
+            national_id_or_passport="ID-MANAGER-METRICS",
+            phone="254712340102",
+        )
+        tenancy = Tenancy.objects.create(
+            unit=unit,
+            tenant=tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=timezone.localdate().replace(day=1),
+        )
+        today = timezone.localdate()
+        invoice = Invoice.objects.create(
+            branch=self.nairobi,
+            tenancy=tenancy,
+            number="INV-MANAGER-METRICS",
+            period_start=today.replace(day=1),
+            period_end=today,
+            due_date=today,
+            total=Decimal("1200.00"),
+        )
+        payment = Payment.objects.create(
+            tenant=tenant,
+            amount=Decimal("500.00"),
+            reference="CASH-MANAGER-METRICS",
+            source=Payment.SOURCE_CASH,
+            collected_by=manager,
+            received_at=timezone.now(),
+        )
+        PaymentAllocation.objects.create(
+            payment=payment,
+            invoice=invoice,
+            amount=Decimal("300.00"),
+        )
+
+        dashboard = self.client.get(f"/api/v1/manager/dashboard?branch_id={self.nairobi.pk}")
+        self.assertEqual(dashboard.status_code, 200, dashboard.content)
+        self.assertEqual(dashboard.json()["metrics"]["total_units"], 1)
+        self.assertEqual(dashboard.json()["metrics"]["occupancy_percent"], 100.0)
+        self.assertEqual(dashboard.json()["metrics"]["expected_rent"], "1200.00")
+        self.assertEqual(dashboard.json()["metrics"]["collected_rent"], "300.00")
+        self.assertEqual(dashboard.json()["metrics"]["today_cash"], "500.00")
+        self.assertEqual(dashboard.json()["metrics"]["cash_by_user"][0]["user_name"], "Branch Manager")
+        self.assertIn("billing", dashboard.json()["cutoffs"])
+
+        report = self.client.get(
+            f"/api/v1/manager/reports?branch_id={self.nairobi.pk}"
+            f"&from={today.replace(day=1).isoformat()}&to={today.isoformat()}"
+        )
+        self.assertEqual(report.status_code, 200, report.content)
+        self.assertEqual(report.json()["collections"]["expected"], "1200.00")
+        self.assertEqual(report.json()["collections"]["collected"], "300.00")
+        self.assertEqual(report.json()["daily_cash"]["total"], "500.00")
+        self.assertEqual(report.json()["collections"]["properties"][0]["property_name"], property_obj.name)
+        self.assertEqual(report.json()["property_options"], [{"id": property_obj.pk, "name": property_obj.name}])
+        self.assertFalse(report.json()["daily_cash"]["deposit_matching_available"])
+
+        denied = self.client.get(f"/api/v1/manager/dashboard?branch_id={self.nakuru.pk}")
+        self.assertEqual(denied.status_code, 404)
+
+    def test_manager_operations_distress_tag_is_branch_scoped_and_audited(self):
+        manager = self.create_user(
+            email="manager-operations@example.com",
+            name="Operations Manager",
+            phone="254712340103",
+        )
+        manager.groups.add(Group.objects.get(name="Branch Manager"))
+        manager.profile.branches.add(self.nairobi)
+        self.client.force_login(manager)
+        property_obj = Property.objects.create(
+            branch=self.nairobi,
+            name="Manager Arrears Property",
+            property_type="Apartment",
+            location="Nairobi",
+        )
+        unit = Unit.objects.create(property=property_obj, code="MA-001", unit_type="Studio")
+        tenant = Tenant.objects.create(
+            branch=self.nairobi,
+            tenant_type=Tenant.INDIVIDUAL,
+            name="Arrears Operations Tenant",
+            national_id_or_passport="ID-MANAGER-OPS",
+            phone="254712340104",
+        )
+        tenancy = Tenancy.objects.create(
+            unit=unit,
+            tenant=tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=timezone.localdate() - timedelta(days=90),
+        )
+        invoice = Invoice.objects.create(
+            branch=self.nairobi,
+            tenancy=tenancy,
+            number="INV-MANAGER-OPS",
+            period_start=timezone.localdate() - timedelta(days=60),
+            period_end=timezone.localdate() - timedelta(days=31),
+            due_date=timezone.localdate() - timedelta(days=40),
+            total=Decimal("8000.00"),
+        )
+        ArrearsPolicy.objects.create(
+            branch=self.nairobi,
+            grace_days=5,
+            penalty_rate=Decimal("0.0000"),
+            demand_after_days=30,
+        )
+
+        operations = self.client.get(f"/api/v1/manager/operations?branch_id={self.nairobi.pk}")
+        self.assertEqual(operations.status_code, 200, operations.content)
+        self.assertEqual([row["invoice_id"] for row in operations.json()["arrears"]], [invoice.pk])
+        self.assertEqual(operations.json()["arrears"][0]["tenant"], tenant.name)
+        self.assertEqual(operations.json()["arrears"][0]["property_id"], property_obj.pk)
+        self.assertEqual(
+            operations.json()["property_options"],
+            [{"id": property_obj.pk, "name": property_obj.name}],
+        )
+
+        escalation_url = f"/api/v1/manager/invoices/{invoice.pk}/distress-escalation"
+        body = {
+            "branch_id": self.nairobi.pk,
+            "escalation_type": "auctioneer",
+            "reason": "Repeated non-payment after notice.",
+        }
+        created = self.client.post(escalation_url, data=body, content_type="application/json")
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="arrears.distress_escalated",
+                entity="Invoice",
+                new_values__invoice_id=invoice.pk,
+            ).exists()
+        )
+        refreshed = self.client.get(f"/api/v1/manager/operations?branch_id={self.nairobi.pk}")
+        self.assertEqual(
+            refreshed.json()["arrears"][0]["distress_escalation"]["escalation_type"],
+            "auctioneer",
+        )
+        duplicate = self.client.post(escalation_url, data=body, content_type="application/json")
+        self.assertEqual(duplicate.status_code, 409)
+
+        outside_scope = self.client.get(f"/api/v1/manager/operations?branch_id={self.nakuru.pk}")
+        self.assertEqual(outside_scope.status_code, 404)
+
 
 class PropertyOfficerTenantOnboardingTests(TestCase):
     def setUp(self):
@@ -14341,6 +15607,39 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         )
         self.move_in_date = timezone.localdate()
         self.client.force_login(self.officer)
+
+    def test_property_officer_can_update_landlord_kra_pin_in_assigned_branch(self):
+        landlord = Landlord.objects.create(
+            branch=self.branch,
+            name="Tax Profile Landlord",
+            id_or_registration_number="TAX-PROFILE-1",
+            phone="254712340010",
+        )
+
+        response = self.client.patch(
+            "/api/v1/property-officer/landlords",
+            data={"landlord_id": landlord.pk, "kra_pin": "a001234567b"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        landlord.refresh_from_db()
+        self.assertEqual(landlord.kra_pin, "A001234567B")
+        self.assertTrue(response.json()["landlord"]["kra_pin_on_file"])
+
+    def test_property_officer_landlord_detail_does_not_disclose_kra_pin(self):
+        landlord = Landlord.objects.create(
+            branch=self.branch,
+            name="Protected Tax Profile",
+            id_or_registration_number="TAX-PROFILE-2",
+            phone="254712340011",
+            kra_pin="A001234567B",
+        )
+
+        response = self.client.get(f"/api/v1/landlords/{landlord.pk}")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn("kra_pin", response.json()["landlord"])
 
     def _onboarding_payload(self, quote, **overrides):
         payload = {
@@ -14625,6 +15924,9 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
                 "Security deposit",
                 "Water deposit",
                 "Electricity deposit",
+                "Garbage",
+                "Water",
+                "Service charge",
             },
         )
         self.assertNotIn("monthly_charges", quote)
@@ -14641,6 +15943,9 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         self.assertEqual(quote_items["Security deposit"], "5000.00")
         self.assertEqual(quote_items["Water deposit"], "1000.00")
         self.assertEqual(quote_items["Electricity deposit"], "2000.00")
+        self.assertEqual(quote_items["Garbage"], "400.00")
+        self.assertEqual(quote_items["Water"], "300.00")
+        self.assertEqual(quote_items["Service charge"], "150.00")
         self.assertEqual(
             quote["total"],
             str(
@@ -14745,6 +16050,34 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         self.assertEqual(payment.method, MoveInPayment.METHOD_OFFICER_CONFIRMATION)
         self.assertEqual(payment.recorded_by, self.officer)
         self.assertEqual(settlement.deposit_total, Decimal("8000.00"))
+        payment_allocations = list(payment.charge_allocations.all())
+        self.assertEqual(
+            sum((item.amount for item in payment_allocations), Decimal("0.00")),
+            payment.amount,
+        )
+        self.assertEqual(
+            sum(
+                (
+                    item.amount
+                    for item in payment_allocations
+                    if item.charge_category == InvoiceLine.CATEGORY_UTILITY_DEPOSIT
+                ),
+                Decimal("0.00"),
+            ),
+            Decimal("3000.00"),
+        )
+        move_in_journal = JournalEntry.objects.get(
+            origin_type="move_in_payment",
+            origin_id=str(payment.pk),
+        )
+        self.assertEqual(
+            sum((line.debit for line in move_in_journal.lines.all()), Decimal("0.00")),
+            payment.amount,
+        )
+        self.assertEqual(
+            sum((line.credit for line in move_in_journal.lines.all()), Decimal("0.00")),
+            payment.amount,
+        )
         invoice = Invoice.objects.get(tenancy=tenancy)
         package = MoveInPackage.objects.get(tenancy=tenancy)
         package_charges = {
@@ -14758,6 +16091,9 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
                 "Security deposit",
                 "Water deposit",
                 "Electricity deposit",
+                "Garbage",
+                "Water",
+                "Service charge",
             },
         )
         self.assertEqual(
@@ -14768,10 +16104,34 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         self.assertEqual(invoice.total, Decimal(quote["total"]))
         self.assertEqual(ledger_payment.amount, invoice.total)
         self.assertEqual(ledger_payment.source, Payment.SOURCE_MPESA)
+        month = quote["start_date"][:7]
+        move_in_ledger = self.client.get(
+            f"/api/v1/property-officer/move-in-ledger?month={month}"
+        )
+        self.assertEqual(move_in_ledger.status_code, 200, move_in_ledger.content)
+        self.assertEqual(move_in_ledger.json()["summary"]["invoiced"], str(invoice.total))
+        self.assertEqual(move_in_ledger.json()["summary"]["paid"], str(invoice.total))
+        self.assertEqual(len(move_in_ledger.json()["ledger"]), 1)
+        monthly_ledger = self.client.get(
+            f"/api/v1/property-officer/monthly-ledger?month={month}"
+        )
+        self.assertEqual(monthly_ledger.status_code, 200, monthly_ledger.content)
+        self.assertEqual(monthly_ledger.json()["summary"]["records"], 0)
         self.assertEqual(ledger_payment.status, Payment.STATUS_ALLOCATED)
         self.assertEqual(
-            PaymentAllocation.objects.get(payment=ledger_payment).amount,
+            sum(
+                PaymentAllocation.objects.filter(payment=ledger_payment).values_list(
+                    "amount",
+                    flat=True,
+                ),
+                Decimal("0.00"),
+            ),
             invoice.total,
+        )
+        self.assertTrue(
+            PaymentAllocation.objects.filter(payment=ledger_payment)
+            .exclude(invoice_line__isnull=True)
+            .exists()
         )
         self.assertTrue(Receipt.objects.filter(payment=ledger_payment).exists())
         self.assertTrue(MoveInPackage.objects.filter(tenancy=tenancy).exists())
@@ -15008,7 +16368,7 @@ class MoveInSettlementTests(TestCase):
             / Decimal(month_days)
             * Decimal(month_days - today.day + 1)
         ).quantize(Decimal("0.01"))
-        expected_total = first_month_rent + Decimal("2500.00")
+        expected_total = first_month_rent + Decimal("2950.00")
         self.assertEqual(settlement.tenant_phone, "254712345678")
         self.assertEqual(settlement.total_required, expected_total)
         self.assertEqual(settlement.outstanding_balance, expected_total)

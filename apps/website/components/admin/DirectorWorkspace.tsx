@@ -4,9 +4,12 @@ import { usePathname } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  ArrowUpRight,
   AlertCircle,
   Building2,
+  CalendarDays,
   CircleDollarSign,
+  FileText,
   MapPin,
   TrendingUp,
   type LucideIcon,
@@ -29,6 +32,12 @@ const currency = new Intl.NumberFormat('en-KE', {
   maximumFractionDigits: 2,
 });
 
+function formatCurrency(value: string | number | null | undefined) {
+  if (value === undefined || value === null || value === '') return 'Unavailable';
+  const amount = Number(value);
+  return Number.isFinite(amount) ? currency.format(amount) : 'Unavailable';
+}
+
 type BranchMetric = {
   id: number;
   name: string;
@@ -39,6 +48,9 @@ type BranchMetric = {
   occupancy_rate: number;
   billed: string;
   collected: string;
+  move_in_invoiced: string;
+  move_in_collected: string;
+  move_out_refunded: string;
   arrears: string;
 };
 
@@ -52,6 +64,9 @@ type OverviewData = {
     occupancy_rate: number;
     billed: string;
     collected: string;
+    move_in_invoiced: string;
+    move_in_collected: string;
+    move_out_refunded: string;
     arrears: string;
   };
   branches: BranchMetric[];
@@ -123,6 +138,11 @@ type PropertyDetailData = {
     invoiced: string;
     move_in_invoiced: string;
     monthly_invoiced: string;
+    monthly_paid: string;
+    monthly_waived: string;
+    monthly_balance: string;
+    move_in_paid: string;
+    move_out_refunded: string;
     other_invoiced: string;
     paid: string;
     waived: string;
@@ -167,45 +187,37 @@ type PropertyDetailData = {
 
 type FinancialData = {
   summary: {
-    billed_rent: string;
     collected_rent: string;
-    move_in_invoiced?: string;
-    monthly_invoiced?: string;
-    other_invoiced?: string;
-    paid_against_invoices?: string;
-    waived_amount?: string;
-    invoice_balance?: string;
-    remittance_total?: string;
-    remittance_count?: number;
-    pending_approval_count?: number;
-    pending_approval: string;
-    approved_payout_count?: number;
-    approved_payouts: string;
-    paid_payout_count?: number;
+    billed_rent: string;
+    gross_rent_expected: string;
+    agency_commission_revenue: string;
+    agency_net_operating_profit: string;
+    arrears: string;
+    move_in_invoiced: string;
+    move_out_refund_issued: string;
+    move_out_refund_paid: string;
     paid_payouts: string;
-    tax_withheld: string;
   };
-
-  property_options?: { id: number; name: string; branch_name: string }[];
-  pending_waiver_count?: number;
-  waiver_requests?: {
+  three_pot_balances?: {
+    agency_income: string;
+    landlord_trust: string;
+    deposit_trust: string;
+    scope: 'agency';
+  };
+  profit_scope: 'agency' | 'branch';
+  tax_filings?: {
     id: number;
-    invoice_id: number | null;
-    invoice_number: string | null;
-    invoice_status: string | null;
-    invoice_total: string | null;
-    waived_amount: string;
-    net_amount_due: string | null;
-    requested_amount: string;
-    reason: string;
-    requested_by: string;
-    created_at: string;
-    billing_month: string;
-    tenant_name: string;
-    unit_code: string;
-    property_name: string;
-    branch_name: string;
+    tax_type: string;
+    period_start: string;
+    period_end: string;
+    due_date: string;
+    taxable_amount: string;
+    tax_amount: string;
+    status: string;
+    receipt_reference: string | null;
+    filed_at: string | null;
   }[];
+
   remittances: {
     id: number;
     landlord_name: string;
@@ -220,6 +232,7 @@ type FinancialData = {
     net_payout: string;
     status: string;
     prepared_by: string;
+    reviewed_by: string | null;
     rejection_reason: string;
     payout_reference: string;
     payout_date: string | null;
@@ -314,6 +327,33 @@ type SettingsData = {
     penalty_rate: string;
     penalty_flat_fee: string;
   }[];
+};
+
+type TaxPolicyValues = {
+  effective_from: string;
+  vat_registered: boolean;
+  vat_rate: string;
+  vat_on_commission_mode: 'exclusive' | 'inclusive';
+  mri_rate: string;
+  default_commission_rate: string;
+  default_letting_fee_rate: string;
+  monthly_remittance_day: number;
+  grace_period_days: number;
+};
+
+type TaxPolicyRecord = TaxPolicyValues & {
+  id: number | null;
+  version: number;
+  effective_to: string | null;
+  status: 'pending' | 'approved' | 'rejected';
+  configured_by: string;
+  configured_at: string | null;
+};
+
+type TaxPolicyData = {
+  active: TaxPolicyRecord | null;
+  form_defaults: TaxPolicyValues;
+  configurations: TaxPolicyRecord[];
 };
 
 type WorkspaceData = OverviewData | PropertyData | PropertyDetailData | FinancialData | AuditData | SettingsData;
@@ -455,8 +495,11 @@ function OverviewSection({ data, userName }: { data: OverviewData; userName: str
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <OverviewMetric label="Occupancy" value={`${data.totals.occupancy_rate}%`} detail={`${data.totals.occupied_units} of ${data.totals.units} units occupied`} icon={TrendingUp} accent="green" progress={occupancy} />
         <OverviewMetric label="Properties" value={String(data.totals.properties)} detail={`${branchCount} ${branchCount === 1 ? 'branch' : 'branches'} in this view`} icon={Building2} accent="blue" />
-        <OverviewMetric label="Rent collected" value={currency.format(Number(data.totals.collected))} detail="Confirmed collections for this period" icon={CircleDollarSign} accent="green" />
-        <OverviewMetric label="Arrears" value={currency.format(Number(data.totals.arrears))} detail="Outstanding across the portfolio" icon={AlertCircle} accent="amber" />
+        <OverviewMetric label="Billed" value={formatCurrency(data.totals.billed)} detail="Monthly invoices for this period" icon={FileText} accent="blue" />
+        <OverviewMetric label="Collected" value={formatCurrency(data.totals.collected)} detail="Payments allocated to monthly invoices" icon={CircleDollarSign} accent="green" />
+        <OverviewMetric label="Move-in invoices" value={formatCurrency(data.totals.move_in_invoiced)} detail="Move-in charges for this period" icon={CalendarDays} accent="blue" />
+        <OverviewMetric label="Move-out refunds" value={formatCurrency(data.totals.move_out_refunded)} detail="Refunds paid to tenants this period" icon={ArrowUpRight} accent="amber" />
+        <OverviewMetric label="Arrears" value={formatCurrency(data.totals.arrears)} detail="Outstanding monthly invoice balances" icon={AlertCircle} accent="red" />
       </div>
       <section className="overflow-hidden rounded-2xl border border-[#e7ebe5] bg-white shadow-[0_8px_24px_rgba(27,48,34,0.035)]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#edf0eb] px-5 py-5 sm:px-6">
@@ -471,7 +514,7 @@ function OverviewSection({ data, userName }: { data: OverviewData; userName: str
         <div className="overflow-x-auto">
           <table className="w-full min-w-[840px] text-left text-sm">
             <thead className="bg-[#f8faf7] text-[10px] font-bold uppercase tracking-[0.12em] text-[#87938a]">
-              <tr>{['Branch', 'Properties', 'Occupied units', 'Occupancy', 'Billed', 'Collected', 'Arrears'].map((label) => <th key={label} className="px-5 py-3.5">{label}</th>)}</tr>
+              <tr>{['Branch', 'Properties', 'Occupied units', 'Occupancy', 'Billed', 'Collected', 'Move-in', 'Move-out refunds', 'Arrears'].map((label) => <th key={label} className="px-5 py-3.5">{label}</th>)}</tr>
             </thead>
             <tbody className="divide-y divide-[#f0f2ef]">
               {branchPagination.pageRecords.map((branch) => (
@@ -480,12 +523,14 @@ function OverviewSection({ data, userName }: { data: OverviewData; userName: str
                   <td className="px-5 py-4 text-[#617067]">{branch.properties}</td>
                   <td className="px-5 py-4 text-[#617067]">{branch.occupied_units} / {branch.units}</td>
                   <td className="px-5 py-4"><span className="rounded-full bg-[#f0f5ec] px-2.5 py-1 text-xs font-semibold text-[#587846]">{branch.occupancy_rate}%</span></td>
-                  <td className="px-5 py-4 text-[#617067]">{currency.format(Number(branch.billed))}</td>
-                  <td className="px-5 py-4 font-semibold text-[#2b4333]">{currency.format(Number(branch.collected))}</td>
-                  <td className="px-5 py-4 text-[#617067]">{currency.format(Number(branch.arrears))}</td>
+                  <td className="px-5 py-4 text-[#617067]">{formatCurrency(branch.billed)}</td>
+                  <td className="px-5 py-4 font-semibold text-[#2b4333]">{formatCurrency(branch.collected)}</td>
+                  <td className="px-5 py-4 text-[#617067]">{formatCurrency(branch.move_in_invoiced)}</td>
+                  <td className="px-5 py-4 text-[#617067]">{formatCurrency(branch.move_out_refunded)}</td>
+                  <td className="px-5 py-4 text-[#617067]">{formatCurrency(branch.arrears)}</td>
                 </tr>
               ))}
-              {data.branches.length === 0 && <tr><td className="px-5 py-8 text-center text-sm text-[#89948c]" colSpan={7}>No branches are available in this scope.</td></tr>}
+              {data.branches.length === 0 && <tr><td className="px-5 py-8 text-center text-sm text-[#89948c]" colSpan={9}>No branches are available in this scope.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -630,9 +675,14 @@ function PropertyDetailSection({
   const property = normalizeDirectorProperty(data.property, data.units.length);
   const summary: PropertyPeriodSummary = {
     invoiced: data.summary.invoiced,
+    monthlyInvoiced: data.summary.monthly_invoiced,
     moveInInvoiced: data.summary.move_in_invoiced,
+    monthlyPaid: data.summary.monthly_paid,
+    moveInPaid: data.summary.move_in_paid,
+    moveOutRefunded: data.summary.move_out_refunded,
+    monthlyBalance: data.summary.monthly_balance,
     paid: data.summary.paid,
-    waived: data.summary.waived,
+    waived: data.summary.monthly_waived,
     expenses: data.summary.expenses,
     balance: data.summary.balance,
   };
@@ -669,211 +719,111 @@ function PropertyDetailSection({
 
 function FinancialsSection({
   data,
-  agencyId,
-  branchId,
-  propertyId,
-  onPropertyChange,
-  onUpdated,
-  onError,
-}: {
-  data: FinancialData;
-  agencyId: number;
-  branchId: number | 'all';
-  propertyId: string;
-  onPropertyChange: (propertyId: string) => void;
-  onUpdated: () => void;
-  onError: (message: string) => void;
-}) {
-  const [busyId, setBusyId] = useState<number | null>(null);
-  const [busyWaiverId, setBusyWaiverId] = useState<number | null>(null);
-
-  async function decide(id: number, action: 'approve' | 'reject') {
-    const reviewNote = action === 'reject' ? window.prompt('Reason for rejecting this remittance:')?.trim() : '';
-    if (action === 'reject' && !reviewNote) return;
-    setBusyId(id);
-    onError('');
-    try {
-      await requestJson(`/api/director/remittances/${id}/decision`, {
-        method: 'POST',
-        body: JSON.stringify({ agency_id: agencyId, action, review_note: reviewNote }),
-      });
-      onUpdated();
-    } catch (error) {
-      onError(error instanceof Error ? error.message : 'Unable to review remittance.');
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function decideWaiver(id: number, decision: 'approved' | 'rejected') {
-    const reason = decision === 'rejected'
-      ? window.prompt('Reason for rejecting this invoice waiver:')?.trim() || ''
-      : '';
-    if (decision === 'rejected' && !reason) return;
-    setBusyWaiverId(id);
-    onError('');
-    try {
-      await requestJson(`/api/property-officer/billing/waivers/${id}`, {
-        method: 'POST',
-        body: JSON.stringify({
-          agency_id: agencyId,
-          ...(branchId !== 'all' ? { branch_id: branchId } : {}),
-          decision,
-          reason,
-        }),
-      });
-      onUpdated();
-    } catch (error) {
-      onError(error instanceof Error ? error.message : 'Unable to decide the invoice waiver.');
-    } finally {
-      setBusyWaiverId(null);
-    }
-  }
+}: { data: FinancialData }) {
 
   const summary = data.summary;
-  const propertyOptions = Array.isArray(data.property_options) ? data.property_options : [];
-  const detailedSummaryAvailable = [
-    summary.move_in_invoiced,
-    summary.monthly_invoiced,
-    summary.other_invoiced,
-    summary.paid_against_invoices,
-    summary.waived_amount,
-    summary.invoice_balance,
-    summary.remittance_total,
-  ].every((value) => typeof value === 'string');
-  const summaryCurrency = (value: string | undefined) =>
-    value === undefined ? 'Unavailable' : currency.format(Number(value));
-  const waiverRequests = Array.isArray(data.waiver_requests) ? data.waiver_requests : null;
-  const [remittanceSearch, setRemittanceSearch] = useState('');
-  const [remittanceStatus, setRemittanceStatus] = useState('all');
-  const [remittanceBranch, setRemittanceBranch] = useState('all');
-  const waiverPagination = usePortalPagination(waiverRequests ?? []);
-  const remittanceBranches = useMemo(
-    () => [...new Set(data.remittances.map((item) => item.branch_name).filter(Boolean))].sort(),
-    [data.remittances],
-  );
-  const remittanceStatuses = useMemo(
-    () => [...new Set(data.remittances.map((item) => item.status).filter(Boolean))].sort(),
-    [data.remittances],
-  );
-  const filteredRemittances = useMemo(() => {
-    const query = remittanceSearch.trim().toLowerCase();
-    return data.remittances.filter((item) => {
-      const matchesSearch = !query || [
-        item.landlord_name,
-        item.branch_name,
-        item.prepared_by,
-        item.payout_reference,
-        item.period_start,
-        item.period_end,
-      ].join(' ').toLowerCase().includes(query);
-      return matchesSearch
-        && (remittanceStatus === 'all' || item.status === remittanceStatus)
-        && (remittanceBranch === 'all' || item.branch_name === remittanceBranch);
-    });
-  }, [data.remittances, remittanceBranch, remittanceSearch, remittanceStatus]);
-  const remittancePagination = usePortalPagination(filteredRemittances);
+  const profitLabel = data.profit_scope === 'branch'
+    ? 'Selected branch net operating profit'
+    : 'Agency net operating profit';
+  const potBalances = data.three_pot_balances;
+  const taxFilings = data.tax_filings ?? [];
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border border-[#e7ebe5] bg-white p-4 shadow-[0_6px_18px_rgba(27,48,34,0.025)] sm:px-5">
-        <p className="max-w-3xl text-sm leading-relaxed text-[#68776d]">
-          Invoice totals follow the invoice service period, not the date the invoice was issued. Payments against invoices and approved waivers are shown separately; waivers reduce the outstanding balance. Cash received during the month is shown as a separate collections figure.
-        </p>
-        <label className="min-w-56 text-xs font-semibold text-[#607267]">Property
-          <select value={propertyId} onChange={(event) => onPropertyChange(event.target.value)} className="mt-1 block w-full rounded-xl border border-[#dfe5df] bg-white px-3 py-2 text-sm font-normal">
-            <option value="all">All properties</option>
-            {propertyOptions.map((property) => <option key={property.id} value={property.id}>{property.name} · {property.branch_name}</option>)}
-          </select>
-        </label>
-      </section>
-      {!detailedSummaryAvailable && (
-        <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
-          The API is missing the monthly financial breakdown. Rebuild or restart the Django API, then refresh this page.
-        </p>
-      )}
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Metric label="Issued invoice value" value={currency.format(Number(summary.billed_rent))} />
-        <Metric label="Move-in invoice value" value={summaryCurrency(summary.move_in_invoiced)} />
-        <Metric label="Monthly invoice value" value={summaryCurrency(summary.monthly_invoiced)} />
-        <Metric label="Other invoice value" value={summaryCurrency(summary.other_invoiced)} />
-        <Metric label="Paid against period invoices" value={summaryCurrency(summary.paid_against_invoices)} />
-        <Metric label="Outstanding after waivers" value={summaryCurrency(summary.invoice_balance)} />
-        <Metric label="Approved waivers" value={summaryCurrency(summary.waived_amount)} />
-        <Metric label="Cash collected this month" value={currency.format(Number(summary.collected_rent))} />
-        <Metric label={`Total remittances (${summary.remittance_count ?? '—'})`} value={summaryCurrency(summary.remittance_total)} />
-        <Metric label={`Awaiting approval (${summary.pending_approval_count ?? '—'})`} value={currency.format(Number(summary.pending_approval))} />
-        <Metric label={`Approved remittances (${summary.approved_payout_count ?? '—'})`} value={currency.format(Number(summary.approved_payouts))} />
-        <Metric label={`Paid remittances (${summary.paid_payout_count ?? '—'})`} value={currency.format(Number(summary.paid_payouts))} />
-        <Metric label="Tax withheld" value={currency.format(Number(summary.tax_withheld))} />
+      <p className="text-xs text-slate-500">
+        Staff payroll remains deferred and is excluded from operating profit. Branch profit includes expenses allocated to that branch’s properties; unallocated agency overhead is excluded.
+      </p>
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+        <Metric
+          label="Gross rent collected"
+          value={formatCurrency(summary.collected_rent)}
+        />
+        <Metric label="Gross rent expected" value={formatCurrency(summary.gross_rent_expected)} />
+        <Metric label="Move-in invoices" value={formatCurrency(summary.move_in_invoiced)} />
+        <Metric label="Move-out refunds issued" value={formatCurrency(summary.move_out_refund_issued)} />
+        <Metric label="Move-out refunds paid" value={formatCurrency(summary.move_out_refund_paid)} />
+        <Metric label="Net agency commission revenue" value={formatCurrency(summary.agency_commission_revenue)} />
+        <Metric label={profitLabel} value={formatCurrency(summary.agency_net_operating_profit)} />
+        <Metric label="Landlord payouts disbursed" value={formatCurrency(summary.paid_payouts)} />
+        <Metric label="Active portfolio arrears" value={formatCurrency(summary.arrears)} />
       </div>
-      <section className="overflow-hidden rounded-2xl border border-amber-200 bg-amber-50">
-        <div className="border-b border-amber-200 px-5 py-4">
-          <h2 className="font-bold text-amber-950">Waiver requests</h2>
-          <p className="mt-1 text-sm text-amber-900">Review pending requests, including those opened before an invoice draft exists. Approved requests are applied when the invoice is generated.</p>
+      <section className="space-y-3">
+        <div>
+          <h2 className="text-base font-bold text-slate-900">Three-Pot solvency</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Current posted cash-ledger balances for the whole agency; cash pots are not allocated by branch.
+          </p>
         </div>
-        <div className="divide-y divide-amber-100">
-          {waiverRequests === null && (
-            <p role="status" className="px-5 py-4 text-sm text-amber-900">
-              Waiver requests are unavailable because the API response is missing waiver data. Restart or redeploy the Django API with the latest changes, then refresh this page.
-            </p>
-          )}
-          {waiverPagination.pageRecords.map((item) => (
-            <article key={item.id} className="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
-              <div className="min-w-64 flex-1 text-sm">
-                <p className="font-bold text-slate-900">{item.property_name} · {item.unit_code} · {item.tenant_name}</p>
-                <p className="mt-1 text-xs text-slate-500">{item.branch_name} · {item.billing_month} · {item.invoice_number ? `Invoice ${item.invoice_number} (${item.invoice_status})` : 'Invoice not drafted'} · Requested by {item.requested_by} · {new Date(item.created_at).toLocaleString()}</p>
-                <p className="mt-2">Request: <strong>{currency.format(Number(item.requested_amount))}</strong> · {item.reason}</p>
-                {item.invoice_total !== null && item.net_amount_due !== null && (
-                  <p className="mt-1 text-xs text-slate-600">Invoice total {currency.format(Number(item.invoice_total))} · already waived {currency.format(Number(item.waived_amount))} · current due {currency.format(Number(item.net_amount_due))}</p>
-                )}
-              </div>
-              <div className="flex gap-2">
-                <button type="button" disabled={busyWaiverId === item.id} onClick={() => void decideWaiver(item.id, 'approved')} className="rounded-lg bg-emerald-800 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">Approve waiver</button>
-                <button type="button" disabled={busyWaiverId === item.id} onClick={() => void decideWaiver(item.id, 'rejected')} className="rounded-lg border border-red-300 px-3 py-2 text-xs font-bold text-red-800 disabled:opacity-50">Reject</button>
-              </div>
-            </article>
-          ))}
-          {waiverRequests?.length === 0 && <p className="px-5 py-6 text-sm text-slate-600">There are no pending invoice waiver requests in this agency/branch scope.</p>}
-        </div>
-        {waiverRequests && data.pending_waiver_count !== undefined && data.pending_waiver_count > waiverRequests.length && (
-          <p className="border-t border-amber-200 px-5 py-3 text-xs text-amber-900">Showing the oldest {waiverRequests.length} pending requests of {data.pending_waiver_count}; review these before continuing to newer requests.</p>
+        {!potBalances ? (
+          <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+            Cash-pot balances are missing from the Director API response. Restart or rebuild the core API service so it serves the current ledger-balance response.
+          </p>
+        ) : (
+          <div className="grid gap-4 sm:grid-cols-3">
+            {[
+              ['Pot 1 · Agency operating income', potBalances.agency_income],
+              ['Pot 2 · Landlord trust funds', potBalances.landlord_trust],
+              ['Pot 3 · Tenant deposits held in trust', potBalances.deposit_trust],
+            ].map(([label, amount]) => (
+              <Metric key={label} label={label} value={formatCurrency(amount)} />
+            ))}
+          </div>
         )}
-        {waiverRequests && <PortalPagination page={waiverPagination.page} pageCount={waiverPagination.pageCount} pageSize={waiverPagination.pageSize} total={waiverRequests.length} onPageChange={waiverPagination.setPage} onPageSizeChange={waiverPagination.setPageSize} />}
       </section>
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
         <div className="border-b border-slate-100 px-5 py-4">
-          <h2 className="font-bold text-slate-900">Landlord remittances</h2>
+          <h2 className="font-bold text-slate-900">KRA filing status</h2>
           <p className="mt-1 text-sm text-slate-500">
-            This section reviews prepared remittance statements and approves or rejects them; it does not execute landlord payouts.{' '}
-            {`Summary totals cover all ${summary.remittance_count} remittances in the selected period. Rejected remittances are excluded from total payout and tax values. The table shows up to 200 most recent records.`}
+            Filing records and proof status are agency-wide; the month filter selects the filing period.
           </p>
-          <div className="mt-4 grid gap-3 sm:grid-cols-3">
-            <label className="text-xs font-semibold text-slate-600">Search remittances
-              <input type="search" value={remittanceSearch} onChange={(event) => setRemittanceSearch(event.target.value)} placeholder="Landlord, reference, period" className="mt-1 block w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-normal" />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">Branch
-              <select value={remittanceBranch} onChange={(event) => setRemittanceBranch(event.target.value)} className="mt-1 block w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-normal">
-                <option value="all">All branches</option>
-                {remittanceBranches.map((branch) => <option key={branch} value={branch}>{branch}</option>)}
-              </select>
-            </label>
-            <label className="text-xs font-semibold text-slate-600">Status
-              <select value={remittanceStatus} onChange={(event) => setRemittanceStatus(event.target.value)} className="mt-1 block w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-normal">
-                <option value="all">All statuses</option>
-                {remittanceStatuses.map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}
-              </select>
-            </label>
-          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-              <tr>{['Landlord', 'Branch', 'Period', 'Collected', 'Commission', 'Expenses', 'Tax', 'Net payout', 'Status', 'Action'].map((label) => <th key={label} className="px-3 py-3">{label}</th>)}</tr>
+              <tr>{['Tax', 'Period', 'Taxable amount', 'Tax due', 'Deadline', 'Status', 'Filed / receipt'].map((label) => <th key={label} className="px-3 py-3">{label}</th>)}</tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {remittancePagination.pageRecords.map((item) => (
+              {taxFilings.map((filing) => (
+                <tr key={filing.id}>
+                  <td className="px-3 py-3 font-semibold">{filing.tax_type.replaceAll('_', ' ').toUpperCase()}</td>
+                  <td className="px-3 py-3">{filing.period_start} – {filing.period_end}</td>
+                  <td className="px-3 py-3">{currency.format(Number(filing.taxable_amount))}</td>
+                  <td className="px-3 py-3 font-semibold">{currency.format(Number(filing.tax_amount))}</td>
+                  <td className="px-3 py-3">{filing.due_date}</td>
+                  <td className="px-3 py-3">
+                    <span className={`rounded-full px-2 py-1 text-xs font-semibold ${filing.status === 'filed' ? 'bg-emerald-100 text-emerald-800' : filing.status === 'ready' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'}`}>
+                      {filing.status.replaceAll('_', ' ')}
+                    </span>
+                  </td>
+                  <td className="px-3 py-3">{filing.filed_at ? new Date(filing.filed_at).toLocaleDateString() : '—'}{filing.receipt_reference && <span className="block text-xs text-slate-500">{filing.receipt_reference}</span>}</td>
+                </tr>
+              ))}
+              {taxFilings.length === 0 && <tr><td colSpan={7} className="px-4 py-6 text-center text-slate-500">No KRA filing records exist for this period.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+        <div className="border-b border-slate-100 px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-bold text-slate-900">Landlord remittance audit</h2>
+              <p className="mt-1 text-sm text-slate-500">Read-only status and payout monitoring. Branch Managers own remittance approval.</p>
+            </div>
+            <a href="/admin/audit" className="text-sm font-semibold text-emerald-800 underline">Open audit trail</a>
+          </div>
+          <p className="mt-1 text-sm text-slate-500">
+            The table reflects statements prepared for the selected period and branch scope.
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+              <tr>{['Landlord', 'Branch', 'Period', 'Collected', 'Commission', 'Expenses', 'Tax', 'Net payout', 'Status', 'Payout'].map((label) => <th key={label} className="px-3 py-3">{label}</th>)}</tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {data.remittances.map((item) => (
                 <tr key={item.id}>
-                  <td className="px-3 py-3 font-semibold">{item.landlord_name}<span className="block text-xs font-normal text-slate-500">Prepared by {item.prepared_by}</span></td>
+                  <td className="px-3 py-3 font-semibold">{item.landlord_name}<span className="block text-xs font-normal text-slate-500">Prepared by {item.prepared_by}</span>{item.reviewed_by && <span className="block text-xs font-normal text-slate-500">Checked by {item.reviewed_by}</span>}</td>
                   <td className="px-3 py-3">{item.branch_name}</td>
                   <td className="px-3 py-3">{item.period_start} – {item.period_end}<span className="block text-xs text-slate-500">Revision {item.revision}</span></td>
                   <td className="px-3 py-3">{currency.format(Number(item.collected_amount))}</td>
@@ -886,20 +836,16 @@ function FinancialsSection({
                     {item.rejection_reason && <span className="mt-1 block max-w-48 text-xs text-red-700">{item.rejection_reason}</span>}
                   </td>
                   <td className="px-3 py-3">
-                    {item.status === 'awaiting_approval' ? (
-                      <div className="flex gap-2">
-                        <button disabled={busyId === item.id} onClick={() => void decide(item.id, 'approve')} className="rounded-lg bg-emerald-700 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50">Approve</button>
-                        <button disabled={busyId === item.id} onClick={() => void decide(item.id, 'reject')} className="rounded-lg border border-red-200 px-2 py-1 text-xs font-semibold text-red-700 disabled:opacity-50">Reject</button>
-                      </div>
-                    ) : <span className="text-xs text-slate-400">—</span>}
+                    {item.payout_date || item.payout_reference
+                      ? `${item.payout_date || 'Date unavailable'} · ${item.payout_reference || 'Reference unavailable'}`
+                      : 'Not disbursed'}
                   </td>
                 </tr>
               ))}
-              {filteredRemittances.length === 0 && <tr><td className="px-4 py-6 text-center text-slate-500" colSpan={10}>{data.remittances.length === 0 ? 'No remittances in this period.' : 'No remittances match these filters.'}</td></tr>}
+              {data.remittances.length === 0 && <tr><td className="px-4 py-6 text-center text-slate-500" colSpan={10}>No remittances in this period.</td></tr>}
             </tbody>
           </table>
         </div>
-        <PortalPagination page={remittancePagination.page} pageCount={remittancePagination.pageCount} pageSize={remittancePagination.pageSize} total={filteredRemittances.length} onPageChange={remittancePagination.setPage} onPageSizeChange={remittancePagination.setPageSize} />
       </section>
     </div>
   );
@@ -969,6 +915,131 @@ function AuditSection({ data }: { data: AuditData }) {
   );
 }
 
+function TaxPolicySection({ agencyId }: { agencyId: number }) {
+  const [data, setData] = useState<TaxPolicyData | null>(null);
+  const [values, setValues] = useState<TaxPolicyValues | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  async function load() {
+    setLoading(true);
+    setError('');
+    try {
+      const result = await requestJson<TaxPolicyData>(
+        `/api/director/tax-configurations?agency_id=${agencyId}`,
+      );
+      setData(result);
+      setValues(result.form_defaults);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to load tax policies.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, [agencyId]);
+
+  function update<K extends keyof TaxPolicyValues>(key: K, value: TaxPolicyValues[K]) {
+    setValues((current) => current ? { ...current, [key]: value } : current);
+  }
+
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!values) return;
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      await requestJson('/api/director/tax-configurations', {
+        method: 'POST',
+        body: JSON.stringify({
+          agency_id: agencyId,
+          effective_from: values.effective_from,
+          mri_rate: values.mri_rate,
+          vat_registered: values.vat_registered,
+          vat_rate: values.vat_rate,
+          vat_on_commission_mode: values.vat_on_commission_mode,
+          default_commission_rate: values.default_commission_rate,
+          default_letting_fee_rate: values.default_letting_fee_rate,
+          monthly_remittance_day: values.monthly_remittance_day,
+          grace_period_days: values.grace_period_days,
+        }),
+      });
+      setNotice('Agency policy settings saved.');
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to save tax policy.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const fieldClass = 'mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm';
+  const latestConfiguration = data?.configurations.find(
+    (configuration) => configuration.status === 'approved',
+  ) ?? null;
+  return (
+    <section className="max-w-5xl space-y-5 rounded-2xl border border-slate-200 bg-white p-5">
+      <div>
+        <h2 className="text-lg font-bold text-slate-900">Policy settings</h2>
+        <p className="mt-1 text-sm text-slate-600">
+          Set the agency-wide MRI/VAT rules and commercial defaults used by remittance and tax workflows. Saved policies take effect from {values?.effective_from || 'the first of next month'}.
+        </p>
+        <p className="mt-2 rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+          Last modified: {latestConfiguration?.configured_at
+            ? `${new Date(latestConfiguration.configured_at).toLocaleString()} by ${latestConfiguration.configured_by}`
+            : 'No saved policy record'}
+        </p>
+      </div>
+
+      {loading && <p className="text-sm text-slate-500">Loading policy settings…</p>}
+      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      {!loading && values && (
+        <form onSubmit={save} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <label className="text-sm font-semibold">MRI rate (%)
+              <input className={fieldClass} type="number" min="0" max="100" step="0.01" value={values.mri_rate} onChange={(event) => update('mri_rate', event.target.value)} />
+            </label>
+            <label className="flex items-center gap-2 text-sm font-semibold">
+              <input type="checkbox" checked={values.vat_registered} onChange={(event) => update('vat_registered', event.target.checked)} />
+              Agency VAT registered
+            </label>
+            <label className="text-sm font-semibold">VAT rate (%)
+              <input className={fieldClass} type="number" min="0" max="100" step="0.01" value={values.vat_rate} onChange={(event) => update('vat_rate', event.target.value)} />
+            </label>
+            <label className="text-sm font-semibold">VAT on commission
+              <select className={fieldClass} value={values.vat_on_commission_mode} onChange={(event) => update('vat_on_commission_mode', event.target.value as TaxPolicyValues['vat_on_commission_mode'])}>
+                <option value="exclusive">VAT exclusive</option>
+                <option value="inclusive">VAT inclusive</option>
+              </select>
+            </label>
+            <label className="text-sm font-semibold">Default commission (%)
+              <input className={fieldClass} type="number" min="0" max="100" step="0.01" value={values.default_commission_rate} onChange={(event) => update('default_commission_rate', event.target.value)} />
+            </label>
+            <label className="text-sm font-semibold">Default letting fee (%)
+              <input className={fieldClass} type="number" min="0" max="100" step="0.01" value={values.default_letting_fee_rate} onChange={(event) => update('default_letting_fee_rate', event.target.value)} />
+            </label>
+            <label className="text-sm font-semibold">Monthly remittance day
+              <input className={fieldClass} type="number" min="1" max="31" step="1" value={values.monthly_remittance_day} onChange={(event) => update('monthly_remittance_day', Number(event.target.value))} />
+            </label>
+            <label className="text-sm font-semibold">Late-penalty grace period (days)
+              <input className={fieldClass} type="number" min="0" max="365" step="1" value={values.grace_period_days} onChange={(event) => update('grace_period_days', Number(event.target.value))} />
+            </label>
+          </div>
+          {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
+          <button disabled={saving} className="rounded-xl bg-emerald-800 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
+            {saving ? 'Saving…' : 'Save agency policy'}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
 function SettingsSection({ data, agencyId, onSaved }: { data: SettingsData; agencyId: number; onSaved: () => void }) {
   const [values, setValues] = useState(data.settings);
   const [paybills, setPaybills] = useState<Record<number, string>>({});
@@ -997,7 +1068,10 @@ function SettingsSection({ data, agencyId, onSaved }: { data: SettingsData; agen
         method: 'PATCH',
         body: JSON.stringify({
           agency_id: agencyId,
-          ...values,
+          grace_period_days: values.grace_period_days,
+          penalty_type: values.penalty_type,
+          penalty_rate: values.penalty_rate,
+          penalty_flat_fee: values.penalty_flat_fee,
           sms_templates: smsTemplates,
           branch_paybills: Object.fromEntries(
             data.branches.map((branch) => [
@@ -1019,18 +1093,9 @@ function SettingsSection({ data, agencyId, onSaved }: { data: SettingsData; agen
   const fieldClass = 'mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm';
   return (
     <div className="space-y-6">
+      <TaxPolicySection agencyId={agencyId} />
       <form onSubmit={save} className="max-w-4xl space-y-6 rounded-2xl border border-slate-200 bg-white p-5">
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="text-sm font-semibold">MRI tax rate (%)
-            <input className={fieldClass} type="number" min="0" max="100" step="0.01" value={values.mri_tax_rate} onChange={(event) => setValues({ ...values, mri_tax_rate: event.target.value })} />
-          </label>
-          <label className="text-sm font-semibold">Commission VAT rate (%)
-            <input className={fieldClass} type="number" min="0" max="100" step="0.01" value={values.commission_vat_rate} onChange={(event) => setValues({ ...values, commission_vat_rate: event.target.value })} />
-          </label>
-          <label className="flex items-center gap-2 text-sm font-semibold">
-            <input type="checkbox" checked={values.commission_vat_enabled} onChange={(event) => setValues({ ...values, commission_vat_enabled: event.target.checked })} />
-            Commission VAT setting enabled
-          </label>
           <label className="text-sm font-semibold">Grace period (days)
             <input className={fieldClass} type="number" min="0" max="365" step="1" value={values.grace_period_days} onChange={(event) => setValues({ ...values, grace_period_days: Number(event.target.value) })} />
           </label>
@@ -1066,9 +1131,6 @@ function SettingsSection({ data, agencyId, onSaved }: { data: SettingsData; agen
         {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
         <button disabled={saving} className="rounded-xl bg-emerald-800 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">{saving ? 'Saving…' : 'Save agency settings'}</button>
       </form>
-      <section className="max-w-4xl rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
-        Tax and VAT settings are stored for this agency. Existing remittance calculations continue to use approved management-agreement tax terms; changing these settings does not retroactively alter existing agreements.
-      </section>
     </div>
   );
 }
@@ -1083,19 +1145,16 @@ export default function DirectorWorkspace() {
   const [data, setData] = useState<WorkspaceData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [actionError, setActionError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
-  const [financialPropertyId, setFinancialPropertyId] = useState('all');
+  const [financialPeriodMode, setFinancialPeriodMode] = useState<'month' | 'range'>('month');
+  const [financialFrom, setFinancialFrom] = useState(() => `${new Date().toISOString().slice(0, 7)}-01`);
+  const [financialTo, setFinancialTo] = useState(() => new Date().toISOString().slice(0, 10));
   const [auditAction, setAuditAction] = useState('');
   const [auditUser, setAuditUser] = useState('');
   const [auditFrom, setAuditFrom] = useState('');
   const [auditTo, setAuditTo] = useState('');
   const [auditFilters, setAuditFilters] = useState({ action: '', user: '', from: '', to: '' });
-
-  useEffect(() => {
-    setFinancialPropertyId('all');
-  }, [agency?.id, branchId]);
 
   const query = useMemo(() => {
     const params = new URLSearchParams();
@@ -1103,15 +1162,17 @@ export default function DirectorWorkspace() {
     if ((view === 'overview' || view === 'properties' || view === 'financials' || view === 'property-detail') && branchId !== 'all') {
       params.set('branch_id', String(branchId));
     }
-    if (view === 'overview' || view === 'financials' || view === 'property-detail') params.set('month', month);
-    if (view === 'financials' && financialPropertyId !== 'all') {
-      params.set('property_id', financialPropertyId);
+    if (view === 'overview' || view === 'property-detail') params.set('month', month);
+    if (view === 'financials' && financialPeriodMode === 'month') params.set('month', month);
+    if (view === 'financials' && financialPeriodMode === 'range') {
+      params.set('from', financialFrom);
+      params.set('to', financialTo);
     }
     if (view === 'audit') {
       for (const [key, value] of Object.entries(auditFilters)) if (value) params.set(key, value);
     }
     return params.toString();
-  }, [agency, auditFilters, branchId, financialPropertyId, month, view]);
+  }, [agency, auditFilters, branchId, financialFrom, financialPeriodMode, financialTo, month, view]);
 
   const load = useCallback(() => setRefreshKey((key) => key + 1), []);
 
@@ -1163,12 +1224,34 @@ export default function DirectorWorkspace() {
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#e7ebe5] bg-white px-4 py-3 shadow-[0_6px_18px_rgba(27,48,34,0.025)] sm:px-5">
           <div>
             <p className="text-xs font-bold text-[#425849]">Reporting period</p>
-            <p className="mt-0.5 text-[11px] text-[#8a968e]">Choose a month to update the portfolio view.</p>
+            <p className="mt-0.5 text-[11px] text-[#8a968e]">Choose a reporting month or date range.</p>
           </div>
-          <label className="text-xs font-semibold text-[#607267]">
-            <span className="sr-only">Reporting month</span>
-            <input aria-label="Reporting month" className="rounded-xl border border-[#dfe5df] bg-[#fbfcfa] px-3 py-2 text-sm font-semibold text-[#34503d] outline-none transition focus:border-[#89a66b] focus:ring-4 focus:ring-[#eaf1e4]" type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
-          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            {view === 'financials' && (
+              <label className="text-xs font-semibold text-[#607267]">
+                <span className="sr-only">Financial period type</span>
+                <select aria-label="Financial period type" className="rounded-xl border border-[#dfe5df] bg-[#fbfcfa] px-3 py-2 text-sm font-semibold text-[#34503d]" value={financialPeriodMode} onChange={(event) => setFinancialPeriodMode(event.target.value as 'month' | 'range')}>
+                  <option value="month">Month</option>
+                  <option value="range">Date range</option>
+                </select>
+              </label>
+            )}
+            {view === 'financials' && financialPeriodMode === 'range' ? (
+              <>
+                <label className="text-xs font-semibold text-[#607267]">From
+                  <input aria-label="Period from" className="ml-2 rounded-xl border border-[#dfe5df] bg-[#fbfcfa] px-3 py-2 text-sm font-semibold text-[#34503d]" type="date" value={financialFrom} onChange={(event) => setFinancialFrom(event.target.value)} />
+                </label>
+                <label className="text-xs font-semibold text-[#607267]">To
+                  <input aria-label="Period to" className="ml-2 rounded-xl border border-[#dfe5df] bg-[#fbfcfa] px-3 py-2 text-sm font-semibold text-[#34503d]" type="date" value={financialTo} onChange={(event) => setFinancialTo(event.target.value)} />
+                </label>
+              </>
+            ) : (
+              <label className="text-xs font-semibold text-[#607267]">
+                <span className="sr-only">Reporting month</span>
+                <input aria-label="Reporting month" className="rounded-xl border border-[#dfe5df] bg-[#fbfcfa] px-3 py-2 text-sm font-semibold text-[#34503d] outline-none transition focus:border-[#89a66b] focus:ring-4 focus:ring-[#eaf1e4]" type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
+              </label>
+            )}
+          </div>
         </div>
       )}
       {view === 'audit' && (
@@ -1184,12 +1267,11 @@ export default function DirectorWorkspace() {
         </form>
       )}
       {error && <p role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">{error}</p>}
-      {actionError && <p role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">{actionError}</p>}
       {loading && <PortalLoading label={`Loading ${view === 'overview' ? 'executive overview' : view}...`} rows={5} />}
       {!loading && !error && view === 'overview' && data && 'totals' in data && <OverviewSection data={data} userName={userName} />}
       {!loading && !error && view === 'properties' && data && 'properties' in data && <PropertiesSection data={data} />}
       {!loading && !error && view === 'property-detail' && data && 'property' in data && <PropertyDetailSection data={data} month={month} onMonthChange={setMonth} />}
-      {!loading && !error && view === 'financials' && data && 'remittances' in data && <FinancialsSection data={data} agencyId={agency.id} branchId={branchId} propertyId={financialPropertyId} onPropertyChange={setFinancialPropertyId} onUpdated={load} onError={setActionError} />}
+      {!loading && !error && view === 'financials' && data && 'remittances' in data && <FinancialsSection data={data} />}
       {!loading && !error && view === 'audit' && data && 'events' in data && <AuditSection data={data} />}
       {!loading && !error && view === 'settings' && data && 'settings' in data && <SettingsSection data={data} agencyId={agency.id} onSaved={load} />}
     </main>

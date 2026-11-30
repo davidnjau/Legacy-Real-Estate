@@ -62,7 +62,8 @@ export default function LegacyImportManager() {
         ? 'Required for this property: water_meter_no, water_current_reading.'
         : 'Do not include water meter or reading columns for this property.'
     }`,
-    'Tenancies: unit_code, tenant_name, tenant_phone, tenancy_start_date; optional tenant_email, expected_move_out_date (only for Notice Given units), tenant_id_number, tenant_kra_pin, tenant_type, company_registration_number, contact_person, tenancy_end_date, tenancy_type, due_day, opening_arrears, arrears_as_of.',
+    'Tenancies: unit_code, tenant_name, tenant_phone, tenancy_start_date; optional tenant_email, expected_move_out_date (only for Notice Given units), tenant_id_number, tenant_kra_pin, tenant_type, company_registration_number, contact_person, tenancy_end_date, tenancy_type, due_day, opening_arrears, arrears_as_of, opening_security_deposit_balance, opening_utility_deposit_balance.',
+    'Opening security and utility balances are the amounts actually held for that tenant, not the configured deposit targets. Leave them blank if unknown; do not import the same opening amounts again as separate deposit receipts.',
   ];
   const reportSheetOptions = useMemo(
     () => [...new Set([

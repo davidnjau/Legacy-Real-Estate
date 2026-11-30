@@ -20,3 +20,12 @@ export async function POST(request: Request) {
     return djangoProxyFailure(error, 'Unable to create the landlord portal account.');
   }
 }
+
+export async function PATCH(request: Request) {
+  try {
+    const body = await request.json();
+    return await forwardDjangoRequest(request, '/property-officer/landlords', { body });
+  } catch (error) {
+    return djangoProxyFailure(error, 'Unable to update landlord tax details.');
+  }
+}

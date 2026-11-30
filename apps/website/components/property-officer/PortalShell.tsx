@@ -80,6 +80,8 @@ const NAV_GROUPS = [
       { href: '/property-officer/imports', label: 'Legacy data import', icon: Upload },
       { href: '/property-officer/ledger', label: 'Migration ledger', icon: WalletCards },
       { href: '/property-officer/monthly-ledger', label: 'Monthly property ledger', icon: CalendarRange },
+      { href: '/property-officer/move-in-ledger', label: 'Move-in ledger', icon: CalendarRange },
+      { href: '/property-officer/move-out-ledger', label: 'Move-out ledger', icon: WalletCards },
     ],
   },
 ];
@@ -144,7 +146,17 @@ const SECTION_GUIDANCE: Record<string, { eyebrow: string; title: string; descrip
   'monthly-ledger': {
     eyebrow: 'Records · Monthly accounts',
     title: 'Monthly property ledger.',
-    description: 'Compare monthly charges, prior balances, payments, waivers, and remaining balances across properties and payment statuses.',
+    description: 'Review monthly invoices only, with prior balances, payments, waivers, and remaining balances across properties.',
+  },
+  'move-in-ledger': {
+    eyebrow: 'Records · Tenant move-ins',
+    title: 'Move-in ledger.',
+    description: 'Separate each move-in month’s rent and fixed utilities from security and utility deposits, payments, and outstanding balances.',
+  },
+  'move-out-ledger': {
+    eyebrow: 'Records · Tenant refunds',
+    title: 'Move-out refund ledger.',
+    description: 'Track refund invoices issued after settlement approval and actual payouts recorded for each move-out.',
   },
 };
 

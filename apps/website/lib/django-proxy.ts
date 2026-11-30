@@ -80,7 +80,9 @@ export async function forwardDjangoRequest(
   });
   const contentType = response.headers.get('content-type') || 'application/json';
   const contentDisposition = response.headers.get('content-disposition');
-  let responseBody: string | ArrayBuffer = contentType.startsWith('image/') || contentType === 'application/pdf'
+  let responseBody: string | ArrayBuffer = contentType.startsWith('image/')
+    || contentType === 'application/pdf'
+    || contentType === 'application/octet-stream'
     ? await response.arrayBuffer()
     : await response.text();
   let responseContentType = contentType;

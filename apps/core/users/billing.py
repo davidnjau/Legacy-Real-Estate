@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from users.arrears import is_migration_opening_balance_invoice
 from users.audit import record_audit_event
+from users.financial_categories import charge_category_for
 from users.models import (
     ArrearsWaiver,
     Invoice,
@@ -101,6 +102,7 @@ def _water_line(unit, period_start):
     )
     return InvoiceLine(
         charge_type="utility",
+        charge_category=charge_category_for("utility", utility.name),
         description=utility.name,
         amount=amount,
         metadata={
@@ -351,6 +353,7 @@ def generate_monthly_invoice(tenancy, period_start, *, status=Invoice.STATUS_ISS
         lines = [
             InvoiceLine(
                 charge_type=charge.charge_type,
+                charge_category=charge_category_for(charge.charge_type, charge.name),
                 description=charge.name,
                 amount=charge.amount,
                 metadata={"unit_charge_id": charge.pk},

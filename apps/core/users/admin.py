@@ -57,6 +57,7 @@ from users.models import (
     SMSLoginChallenge,
     SMSDelivery,
     Tenancy,
+    TenantBlacklistReview,
     Tenant,
     TenantDocument,
     Unit,
@@ -1016,6 +1017,7 @@ class TenantAdmin(admin.ModelAdmin):
     list_display = ("name", "tenant_type", "branch", "phone", "is_blacklisted", "is_provisional")
     list_filter = ("branch", "tenant_type", "is_blacklisted", "is_provisional")
     search_fields = ("name", "company_registration_number", "national_id_or_passport", "phone", "email")
+    readonly_fields = ("is_blacklisted", "blacklist_reason")
 
     def save_model(self, request, obj, form, change):
         previous = _tenant_audit_values(Tenant.objects.get(pk=obj.pk)) if change else None
@@ -1027,6 +1029,34 @@ class TenantAdmin(admin.ModelAdmin):
             old_values=previous,
             new_values=_tenant_audit_values(obj),
         )
+
+
+@admin.register(TenantBlacklistReview)
+class TenantBlacklistReviewAdmin(admin.ModelAdmin):
+    list_display = ("tenant", "status", "requested_by", "reviewed_by", "created_at")
+    list_filter = ("status", "tenant__branch")
+    search_fields = ("tenant__name", "reason", "evidence_summary")
+    readonly_fields = (
+        "tenant",
+        "requested_by",
+        "reason",
+        "evidence_summary",
+        "status",
+        "reviewed_by",
+        "reviewed_at",
+        "decision_reason",
+        "created_at",
+        "updated_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(Tenancy)

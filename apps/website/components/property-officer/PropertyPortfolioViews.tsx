@@ -41,9 +41,14 @@ export type PropertyProfile = {
 
 export type PropertyPeriodSummary = {
   invoiced: string;
+  monthlyInvoiced?: string;
   moveInInvoiced: string;
+  monthlyPaid?: string;
+  moveInPaid?: string;
+  moveOutRefunded?: string;
   paid: string;
   waived: string;
+  monthlyBalance?: string;
   expenses: string;
   balance: string;
 };
@@ -275,12 +280,14 @@ export function PropertyDetailView({
       </section>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        <PropertyMetric label="Total billed" value={summary.invoiced} />
+        <PropertyMetric label="Monthly invoices billed" value={summary.monthlyInvoiced ?? summary.invoiced} />
         <PropertyMetric label="Move-in invoices" value={summary.moveInInvoiced} />
-        <PropertyMetric label="Total paid" value={summary.paid} />
+        <PropertyMetric label="Monthly invoices collected" value={summary.monthlyPaid ?? summary.paid} />
+        <PropertyMetric label="Move-in invoices collected" value={summary.moveInPaid ?? '0.00'} />
+        <PropertyMetric label="Move-out refunds paid" value={summary.moveOutRefunded ?? '0.00'} />
         <PropertyMetric label="Total waived" value={summary.waived} />
         <PropertyMetric label="Total expenses" value={summary.expenses} />
-        <PropertyMetric label="Balance" value={summary.balance} />
+        <PropertyMetric label="Monthly balance" value={summary.monthlyBalance ?? summary.balance} />
       </div>
 
       <section className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:grid-cols-2">

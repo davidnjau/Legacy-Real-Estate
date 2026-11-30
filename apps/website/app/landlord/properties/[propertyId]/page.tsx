@@ -78,9 +78,14 @@ type LandlordPropertyPayload = {
   }[];
   summary: {
     invoiced: string;
+    monthly_invoiced: string;
+    monthly_paid: string;
     move_in_invoiced: string;
+    move_in_paid: string;
+    move_out_refunded: string;
     paid: string;
     waived: string;
+    monthly_balance: string;
     balance: string;
     expenses: string;
   };
@@ -220,7 +225,12 @@ export default function LandlordPropertyDetailPage() {
   const summary: PropertyPeriodSummary | null = property?.summary
     ? {
       invoiced: property.summary.invoiced,
+      monthlyInvoiced: property.summary.monthly_invoiced,
       moveInInvoiced: property.summary.move_in_invoiced,
+      monthlyPaid: property.summary.monthly_paid,
+      moveInPaid: property.summary.move_in_paid,
+      moveOutRefunded: property.summary.move_out_refunded,
+      monthlyBalance: property.summary.monthly_balance,
       paid: property.summary.paid,
       waived: property.summary.waived,
       expenses: property.summary.expenses,

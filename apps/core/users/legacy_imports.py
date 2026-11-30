@@ -625,6 +625,7 @@ def _import_property_inventory(property_obj, user, tables, *, commit):
         "opening_arrears": 0,
         "meter_readings": 0,
         "deposit_accounts": 0,
+        "deposits": 0,
     }
     skipped = []
     activation_emails = []
@@ -665,6 +666,98 @@ def _import_property_inventory(property_obj, user, tables, *, commit):
 
     def problem(sheet, row, message):
         raise ImportProblem(sheet, row["_row"], message)
+
+    def deposit_target_for(unit, row):
+        definition = unit_types.get(unit.unit_type.casefold())
+        if definition is None:
+            problem("tenancies", row, "The unit type no longer has a saved property definition.")
+        values = _unit_type_values(definition)
+        return sum(
+            (
+                _decimal(values["security_deposit"], "tenancies", row, "security_deposit"),
+                *(
+                    _decimal(
+                        utility["deposit_amount"],
+                        "tenancies",
+                        row,
+                        f"{utility['name']} deposit",
+                    )
+                    for utility in (
+                        _utility_values(item)
+                        for item in values["utilities"]
+                    )
+                    if utility["deposit_amount"] not in (None, "")
+                ),
+            ),
+            Decimal("0.00"),
+        )
+
+    def apply_opening_deposit_balances(tenancy, row, target_amount):
+        amounts = []
+        for field, category in (
+            ("opening_security_deposit_balance", "security"),
+            ("opening_utility_deposit_balance", "utility"),
+        ):
+            raw_amount = row.get(field)
+            if raw_amount in (None, ""):
+                continue
+            amount = _decimal(raw_amount, "tenancies", row, field)
+            if amount > 0:
+                amounts.append((category, amount))
+        if not amounts:
+            return
+
+        account, account_created = DepositAccount.objects.select_for_update().get_or_create(
+            tenancy=tenancy,
+            defaults={"target_amount": target_amount},
+        )
+        if account_created:
+            created["deposit_accounts"] += 1
+        opening_prefix = f"LEGACY-OPENING-{tenancy.pk}-"
+        opening_entries = DepositEntry.objects.filter(
+            account=account,
+            reference__startswith=opening_prefix,
+        )
+        if (
+            account.balance > 0 and not opening_entries.exists()
+        ) or DepositEntry.objects.filter(account=account).exclude(
+            reference__startswith=opening_prefix
+        ).exists():
+            problem(
+                "tenancies",
+                row,
+                "Opening deposit balances can only be imported before other deposit ledger activity; "
+                "review and record later adjustments through the deposit workflow.",
+            )
+
+        changed = False
+        for category, amount in amounts:
+            reference = f"{opening_prefix}{category.upper()}"
+            existing_entry = DepositEntry.objects.filter(reference=reference).first()
+            if existing_entry:
+                if existing_entry.account_id != account.pk:
+                    problem("tenancies", row, "The opening deposit reference is already used by another account.")
+                if existing_entry.amount != amount:
+                    problem(
+                        "tenancies",
+                        row,
+                        f"The opening {category} deposit balance was already imported and cannot be changed here; "
+                        "use the deposit workflow for a correction.",
+                    )
+                continue
+            DepositEntry.objects.create(
+                account=account,
+                entry_type=DepositEntry.TYPE_ADJUSTMENT,
+                amount=amount,
+                reference=reference,
+                description=f"Legacy opening {category} deposit balance",
+                created_by=user,
+            )
+            account.balance += amount
+            created["deposits"] += 1
+            changed = True
+        if changed:
+            account.save(update_fields=["balance", "updated_at"])
 
     unit_rows = {}
     tenancy_rows = {}
@@ -989,7 +1082,24 @@ def _import_property_inventory(property_obj, user, tables, *, commit):
                         active_tenancy.tenant.email = tenant_email
                         active_tenancy.tenant.full_clean()
                         active_tenancy.tenant.save(update_fields=["email", "updated_at"])
-                    skip("tenancies", row, "This unit already has an active tenancy; existing tenancy and balances were not changed.")
+                    if any(
+                        row.get(field) not in (None, "")
+                        for field in (
+                            "opening_security_deposit_balance",
+                            "opening_utility_deposit_balance",
+                        )
+                    ):
+                        existing_deposit_account = DepositAccount.objects.filter(
+                            tenancy=active_tenancy
+                        ).first()
+                        apply_opening_deposit_balances(
+                            active_tenancy,
+                            row,
+                            existing_deposit_account.target_amount
+                            if existing_deposit_account
+                            else deposit_target_for(unit, row),
+                        )
+                    skip("tenancies", row, "This unit already has an active tenancy; tenancy details were not overwritten.")
                     _prepare_tenant_activation(
                         active_tenancy.tenant,
                         active_tenancy,
@@ -1114,38 +1224,18 @@ def _import_property_inventory(property_obj, user, tables, *, commit):
                 tenancy.save()
                 created["tenancies"] += 1
                 _create_imported_handover_record(tenancy, property_obj, created)
-                target_deposit = sum(
-                    (
-                        _decimal(
-                            _unit_type_values(unit_types[unit.unit_type.casefold()])["security_deposit"],
-                            "tenancies",
-                            row,
-                            "security_deposit",
-                        ),
-                        *(
-                            _decimal(
-                                utility["deposit_amount"],
-                                "tenancies",
-                                row,
-                                f"{utility['name']} deposit",
-                            )
-                            for utility in (
-                                _utility_values(item)
-                                for item in _unit_type_values(
-                                    unit_types[unit.unit_type.casefold()]
-                                )["utilities"]
-                            )
-                            if utility["deposit_amount"] not in (None, "")
-                        ),
-                    ),
-                    Decimal("0.00"),
-                )
-                _, account_created = DepositAccount.objects.get_or_create(
+                target_deposit = deposit_target_for(unit, row)
+                deposit_account, account_created = DepositAccount.objects.get_or_create(
                     tenancy=tenancy,
                     defaults={"target_amount": target_deposit},
                 )
                 if account_created:
                     created["deposit_accounts"] += 1
+                apply_opening_deposit_balances(
+                    tenancy,
+                    row,
+                    target_deposit,
+                )
 
                 arrears_value = row.get("opening_arrears")
                 arrears_date_value = row.get("arrears_as_of")

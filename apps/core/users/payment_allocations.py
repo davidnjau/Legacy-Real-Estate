@@ -1,9 +1,11 @@
 from decimal import Decimal
 
+from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
 from users.arrears import invoice_arrears
+from users.financial_payments import post_tenant_payment_accounting
 from users.models import (
     AuditLog,
     ArrearsWaiver,
@@ -59,6 +61,7 @@ def invoice_outstanding_amount(invoice):
     )["total_due"]
 
 
+@transaction.atomic
 def apply_tenant_credit(invoice, outstanding_amount=None):
     remaining_due = (
         invoice_outstanding_amount(invoice)
@@ -97,6 +100,7 @@ def apply_tenant_credit(invoice, outstanding_amount=None):
         credit.payment.save(
             update_fields=["allocated_amount", "credit_amount", "status"]
         )
+        post_tenant_payment_accounting(credit.payment)
         credit_applied += amount
         remaining_due -= amount
         AuditLog.objects.create(
