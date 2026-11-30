@@ -66,7 +66,7 @@ jobs:
           scp -i "$HOME/.ssh/staging" legacy-real-estate.tar.gz \
             "$STAGING_USER@$STAGING_HOST:/tmp/legacy-real-estate.tar.gz"
 
-      - name: Sync WhatsApp configuration from GitHub secrets
+      - name: Sync staging integration settings from GitHub secrets
         env:
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
           STAGING_USER: ${{ secrets.STAGING_USER }}
@@ -83,23 +83,33 @@ jobs:
           MPESA_SHORTCODE: ${{ secrets.MPESA_SHORTCODE }}
           MPESA_PASSKEY: ${{ secrets.MPESA_PASSKEY }}
           MPESA_BASE_URL: ${{ secrets.MPESA_BASE_URL }}
+          UPTIME_KUMA_AUTH_PASSWORD_HASH: ${{ secrets.UPTIME_KUMA_AUTH_PASSWORD_HASH }}
         run: |
-          : > whatsapp.env
-          chmod 600 whatsapp.env
+          if [ -z "$UPTIME_KUMA_AUTH_PASSWORD_HASH" ]; then
+            echo "Set UPTIME_KUMA_AUTH_PASSWORD_HASH in the staging GitHub environment." >&2
+            exit 1
+          fi
+          : > staging-integrations.env
+          chmod 600 staging-integrations.env
           for name in WHATSAPP_BACKEND WHATSAPP_ACCESS_TOKEN \
                       WHATSAPP_PHONE_NUMBER_ID WHATSAPP_WABA_ID \
                       WHATSAPP_APP_SECRET WHATSAPP_VERIFY_TOKEN \
                       WHATSAPP_WEBHOOK_TOKEN WHATSAPP_ACTIVATION_TEMPLATE \
                       MPESA_CONSUMER_KEY MPESA_CONSUMER_SECRET \
-                      MPESA_SHORTCODE MPESA_PASSKEY MPESA_BASE_URL; do
+                      MPESA_SHORTCODE MPESA_PASSKEY MPESA_BASE_URL \
+                      UPTIME_KUMA_AUTH_PASSWORD_HASH; do
             value="${!name}"
             if [ -n "$value" ]; then
-              printf '%s=%s\n' "$name" "$value" >> whatsapp.env
+              if [ "$name" = "UPTIME_KUMA_AUTH_PASSWORD_HASH" ]; then
+                printf "%s='%s'\n" "$name" "$value" >> staging-integrations.env
+              else
+                printf '%s=%s\n' "$name" "$value" >> staging-integrations.env
+              fi
             fi
           done
-          if [ -s whatsapp.env ]; then
-            scp -i "$HOME/.ssh/staging" whatsapp.env \
-              "$STAGING_USER@$STAGING_HOST:/tmp/whatsapp.env"
+          if [ -s staging-integrations.env ]; then
+            scp -i "$HOME/.ssh/staging" staging-integrations.env \
+              "$STAGING_USER@$STAGING_HOST:/tmp/staging-integrations.env"
             ssh -i "$HOME/.ssh/staging" "$STAGING_USER@$STAGING_HOST" \
               'bash -s' <<'REMOTE'
           set -euo pipefail
@@ -109,14 +119,14 @@ jobs:
             grep -v "^${name}=" /srv/legacy-real-estate/.env > /tmp/env.merged || true
             printf '%s\n' "$line" >> /tmp/env.merged
             mv /tmp/env.merged /srv/legacy-real-estate/.env
-          done < /tmp/whatsapp.env
+          done < /tmp/staging-integrations.env
           chmod 600 /srv/legacy-real-estate/.env
-          rm -f /tmp/whatsapp.env
+          rm -f /tmp/staging-integrations.env
           REMOTE
           else
-            echo "No WhatsApp secrets configured; skipping."
+            echo "No staging integration settings configured; skipping."
           fi
-          rm -f whatsapp.env
+          rm -f staging-integrations.env
 
       - name: Deploy and verify
         env:
@@ -148,12 +158,16 @@ jobs:
             echo "Set SOFTLINK_SMS_API_KEY in the staging VPS environment before deploying." >&2
             exit 1
           fi
+          if ! grep -q "^UPTIME_KUMA_AUTH_PASSWORD_HASH=." /srv/legacy-real-estate/.env; then
+            echo "Set UPTIME_KUMA_AUTH_PASSWORD_HASH before deploying Uptime Kuma." >&2
+            exit 1
+          fi
           cd /srv/legacy-real-estate/release
           docker compose --env-file /srv/legacy-real-estate/.env \
             -f tools/staging/docker-compose.yml config >/dev/null
           docker compose --env-file /srv/legacy-real-estate/.env \
             -f tools/staging/docker-compose.yml up -d --build --remove-orphans
-          for service in rabbitmq core sms-worker celery-worker celery-beat; do
+          for service in rabbitmq core sms-worker celery-worker celery-beat uptime-kuma; do
             container_id=$(docker compose --env-file /srv/legacy-real-estate/.env \
               -f tools/staging/docker-compose.yml ps -q "$service")
             if [ -z "$container_id" ]; then

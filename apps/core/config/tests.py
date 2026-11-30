@@ -15033,6 +15033,43 @@ class UserAccessTests(TestCase):
 
     @override_settings(
         AUTH_SMS_BACKEND="users.sms.SoftlinkSMSBackend",
+        SOFTLINK_SMS_API_KEY="test-softlink-key",
+        SOFTLINK_SMS_API_URL="https://api.softlinksms.co.ke/api/v1/sms",
+        SOFTLINK_SMS_TRAFFIC_CLASS="promotional",
+    )
+    def test_sms_delivery_preserves_softlink_http_status_without_provider_body(self):
+        from urllib.error import HTTPError
+
+        user = self.create_user(
+            email="softlink-http-error@example.com",
+            phone="254712345632",
+        )
+        queue_template_sms(
+            user.profile.phone,
+            "payment_receipt",
+            {
+                "reference": "RECEIPT-HTTP-ERROR",
+                "amount": "500.00",
+                "agency_name": "Legacy Real Estate",
+            },
+            actor=user,
+        )
+        provider_error = HTTPError(
+            "https://api.softlinksms.co.ke/api/v1/sms",
+            401,
+            "Unauthorized",
+            {},
+            None,
+        )
+        with patch("users.sms.urlopen", side_effect=provider_error):
+            failed_attempt = dispatch_next_sms_delivery()
+
+        self.assertEqual(failed_attempt.status, SMSDelivery.STATUS_QUEUED)
+        self.assertEqual(failed_attempt.error_code, "SOFTLINK_HTTP_401")
+        self.assertNotIn("Unauthorized", failed_attempt.error_code)
+
+    @override_settings(
+        AUTH_SMS_BACKEND="users.sms.SoftlinkSMSBackend",
         SOFTLINK_SMS_API_KEY="",
     )
     def test_finance_login_does_not_depend_on_sms_provider(self):

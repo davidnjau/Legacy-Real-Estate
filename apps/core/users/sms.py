@@ -171,6 +171,12 @@ class ConsoleSMSBackend:
         logger.warning("Development-only SMS to %s: %s", phone, message)
 
 
+class SoftlinkSMSDeliveryError(RuntimeError):
+    def __init__(self, message, *, error_code):
+        super().__init__(message)
+        self.error_code = error_code
+
+
 class SoftlinkSMSBackend:
     def send(self, phone, message, *, idempotency_key):
         api_key = settings.SOFTLINK_SMS_API_KEY
@@ -210,11 +216,20 @@ class SoftlinkSMSBackend:
             with urlopen(request, timeout=settings.SOFTLINK_SMS_TIMEOUT_SECONDS) as response:
                 response_body = response.read()
         except HTTPError as exc:
-            raise RuntimeError(f"Softlink rejected the SMS request (HTTP {exc.code}).") from None
+            raise SoftlinkSMSDeliveryError(
+                f"Softlink rejected the SMS request (HTTP {exc.code}).",
+                error_code=f"SOFTLINK_HTTP_{exc.code}",
+            ) from None
         except URLError:
-            raise RuntimeError("Softlink SMS service could not be reached.") from None
+            raise SoftlinkSMSDeliveryError(
+                "Softlink SMS service could not be reached.",
+                error_code="SOFTLINK_UNREACHABLE",
+            ) from None
         except TimeoutError:
-            raise RuntimeError("Softlink SMS request timed out.") from None
+            raise SoftlinkSMSDeliveryError(
+                "Softlink SMS request timed out.",
+                error_code="SOFTLINK_TIMEOUT",
+            ) from None
 
         if not response_body:
             return None
@@ -230,7 +245,10 @@ class SoftlinkSMSBackend:
             "failure",
             "rejected",
         }:
-            raise RuntimeError("Softlink rejected the SMS request.")
+            raise SoftlinkSMSDeliveryError(
+                "Softlink rejected the SMS request.",
+                error_code="SOFTLINK_REJECTED",
+            )
         return result.get("message_id") or result.get("id")
 
 
@@ -424,9 +442,10 @@ def dispatch_next_sms_delivery(*, now=None, max_attempts=5):
             idempotency_key=f"sms-delivery-{delivery.pk}",
         )
     except Exception as exc:
+        error_code = getattr(exc, "error_code", type(exc).__name__)[:100]
         with transaction.atomic():
             delivery.refresh_from_db()
-            delivery.error_code = type(exc).__name__[:100]
+            delivery.error_code = error_code
             delivery.locked_at = None
             if delivery.attempts >= max_attempts:
                 delivery.status = SMSDelivery.STATUS_FAILED
@@ -451,7 +470,7 @@ def dispatch_next_sms_delivery(*, now=None, max_attempts=5):
             "SMS delivery %s failed on attempt %s (%s).",
             delivery.pk,
             delivery.attempts,
-            type(exc).__name__,
+            error_code,
         )
         return delivery
 

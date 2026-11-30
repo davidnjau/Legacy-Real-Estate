@@ -77,6 +77,11 @@ services:
       WHATSAPP_WEBHOOK_TOKEN: ${WHATSAPP_WEBHOOK_TOKEN:-}
       WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
       WHATSAPP_ACTIVATION_TEMPLATE: ${WHATSAPP_ACTIVATION_TEMPLATE:-}
+      WHATSAPP_DEMO_CARETAKER_PHONE_1: ${WHATSAPP_DEMO_CARETAKER_PHONE_1:-}
+      WHATSAPP_DEMO_CARETAKER_PHONE_2: ${WHATSAPP_DEMO_CARETAKER_PHONE_2:-}
+      WHATSAPP_DEMO_TENANT_PHONE_1: ${WHATSAPP_DEMO_TENANT_PHONE_1:-}
+      WHATSAPP_DEMO_TENANT_PHONE_2: ${WHATSAPP_DEMO_TENANT_PHONE_2:-}
+      DEMO_LANDLORD_NAIROBI_PHONE: ${DEMO_LANDLORD_NAIROBI_PHONE:-}
       NCBA_ENVIRONMENT: ${NCBA_ENVIRONMENT:-sandbox}
       NCBA_USERNAME: ${NCBA_USERNAME:-}
       NCBA_PASSWORD: ${NCBA_PASSWORD:-}
@@ -316,11 +321,32 @@ services:
     depends_on:
       - core
 
+  uptime-kuma:
+    image: louislam/uptime-kuma:2
+    restart: unless-stopped
+    volumes:
+      - uptime_kuma_data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
     environment:
       STAGING_DOMAIN: ${STAGING_DOMAIN}
+      UPTIME_KUMA_DOMAIN: ${UPTIME_KUMA_DOMAIN:-status.${STAGING_DOMAIN}}
+      UPTIME_KUMA_AUTH_USER: ${UPTIME_KUMA_AUTH_USER:-uptime-admin}
+      UPTIME_KUMA_AUTH_PASSWORD_HASH: ${UPTIME_KUMA_AUTH_PASSWORD_HASH:?Set UPTIME_KUMA_AUTH_PASSWORD_HASH}
     ports:
       - "80:80"
       - "443:443"
@@ -331,6 +357,7 @@ services:
     depends_on:
       - core
       - website
+      - uptime-kuma
 
 volumes:
   postgres_data:
@@ -339,3 +366,4 @@ volumes:
   minio_data:
   caddy_data:
   caddy_config:
+  uptime_kuma_data:

@@ -315,7 +315,13 @@ def property_period_collections(property_obj, period_start):
 
 
 @transaction.atomic
-def record_property_expense_payment(*, expense, paid_by, payment_reference):
+def record_property_expense_payment(
+    *,
+    expense,
+    paid_by,
+    payment_reference,
+    paid_at=None,
+):
     expense = (
         PropertyExpense.objects.select_for_update(of=("self",))
         .select_related("property__branch__agency", "property__landlord", "approved_by")
@@ -334,7 +340,7 @@ def record_property_expense_payment(*, expense, paid_by, payment_reference):
         raise ValidationError("The expense approver cannot also record its payment.")
     agency = expense.property.branch.agency
     accounts = ensure_default_chart_of_accounts(agency)
-    paid_at = timezone.now()
+    paid_at = paid_at or timezone.now()
     entry = post_journal_entry(
         agency=agency,
         reference=f"PROPERTY-EXPENSE-{expense.pk}",

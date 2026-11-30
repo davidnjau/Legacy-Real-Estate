@@ -93,6 +93,9 @@ jobs:
           OBJECT_STORAGE_BUCKET: legacy-private
           OBJECT_STORAGE_REGION: us-east-1
           STAGING_DOMAIN: localhost
+          UPTIME_KUMA_DOMAIN: status.localhost
+          UPTIME_KUMA_AUTH_USER: ci-placeholder-user
+          UPTIME_KUMA_AUTH_PASSWORD_HASH: ci-placeholder-hash
           EMAIL_DELIVERY_BACKEND: softlink
           SOFTLINK_EMAIL_API_KEY: ci-placeholder-email-key
 

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm_seed:
-        description: Create the WhatsApp demo dataset on staging (idempotent)
+        description: Seed demo data (requires private WhatsApp and Nairobi landlord phones on the VPS)
         required: true
         type: boolean
         default: false

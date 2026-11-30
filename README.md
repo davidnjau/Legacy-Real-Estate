@@ -96,6 +96,43 @@ Compose uses disposable local-only credentials and a Redis volume configured
 with append-only persistence. Do not reuse those credentials or this local
 stack for staging or production.
 
+### Isolated local demo data
+
+The demo seed reuses agency/property names and should not be run against a
+local database that already contains operational data. Start a separate Compose
+project to get its own database volume and avoid changing the default local
+stack:
+
+```bash
+POSTGRES_HOST_PORT=55433 \
+REDIS_HOST_PORT=6380 \
+RABBITMQ_MANAGEMENT_HOST_PORT=15673 \
+CORE_HOST_PORT=8001 \
+WEBSITE_HOST_PORT=3002 \
+MINIO_HOST_PORT=9002 \
+MINIO_CONSOLE_HOST_PORT=9003 \
+MAILPIT_WEB_HOST_PORT=8026 \
+MAILPIT_SMTP_HOST_PORT=1026 \
+AUTH_SMS_BACKEND=users.sms.ConsoleSMSBackend \
+NEXT_DIST_DIR=.next-demo \
+docker compose --env-file .env -p legacy-demo \
+  -f tools/local/docker-compose.yml up -d --build
+
+docker compose --env-file .env -p legacy-demo \
+  -f tools/local/docker-compose.yml run --rm core \
+  python manage.py seed_whatsapp_demo
+```
+
+Set the four `WHATSAPP_DEMO_*_PHONE_*` variables,
+`DEMO_LANDLORD_NAIROBI_PHONE`, and optional `LOCAL_DEMO_PASSWORD` in the ignored
+repository-root `.env` file. The seed uses the current month for paid operations
+and leaves next-month invoices as drafts.
+Open the isolated website at `http://localhost:3002`; the API health endpoint
+is `http://localhost:8001/api/v1/health`. Keep the console SMS backend enabled
+for this dataset; it logs deliveries locally instead of contacting phone
+numbers. Stop only the isolated project with
+`docker compose -p legacy-demo -f tools/local/docker-compose.yml down`.
+
 ### Local RabbitMQ credentials
 
 The local stack uses a dedicated RabbitMQ account for Django/Celery rather than
@@ -168,9 +205,9 @@ docker compose -f tools/local/docker-compose.yml up -d --force-recreate core sms
 
 This sends real SMS to real phone numbers; use controlled test recipients and
 keep the API key and SMS worker logs private. With Softlink enabled, the worker
-logs delivery status and provider errors, not the full message body. Authorized
-staff can also review delivery statuses and provider references in Django
-Admin's read-only `SMSDelivery` list.
+logs delivery status and safe provider failure codes (including HTTP status),
+not the full message body. Authorized staff can also review delivery statuses
+and error codes in Django Admin's read-only `SMSDelivery` list.
 
 ### Local WhatsApp bot console
 
@@ -287,6 +324,20 @@ The GitHub Actions `staging` environment must also have `STAGING_HOST`,
 `STAGING_USER`, and `STAGING_SSH_KEY` configured for the deployment workflow.
 These are SSH deployment secrets; the application and RabbitMQ runtime
 credentials remain on the VPS.
+
+Staging includes a self-hosted Uptime Kuma instance at
+`https://status.staging.legacyhomes.live` by default. Point that hostname to
+the staging VPS (or set `UPTIME_KUMA_DOMAIN` in its `.env`), then add the
+`UPTIME_KUMA_AUTH_PASSWORD_HASH` secret to the GitHub Actions `staging`
+environment. Store a Caddy-generated bcrypt hash rather than the plaintext
+password; generate one interactively with
+`docker run --rm -it caddy:2-alpine caddy hash-password`. The deploy workflow
+syncs the hash to the VPS and protects the dashboard with HTTP Basic
+Authentication. After deployment, sign in through that prompt, create the
+Kuma administrator, add monitors for the public site and `/api/v1/health`, and
+configure an alert channel in Kuma. Kuma shares the staging VPS, so use a
+separate external monitor as well if alerts must cover a full VPS or network
+outage.
 
 For the current staging-led delivery flow, work may be committed locally and
 pushed directly to the `staging` branch:

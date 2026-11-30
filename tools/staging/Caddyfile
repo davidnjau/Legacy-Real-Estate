@@ -18,3 +18,11 @@
         reverse_proxy website:3000
     }
 }
+
+{$UPTIME_KUMA_DOMAIN} {
+    basic_auth {
+        {$UPTIME_KUMA_AUTH_USER} {$UPTIME_KUMA_AUTH_PASSWORD_HASH}
+    }
+
+    reverse_proxy uptime-kuma:3001
+}

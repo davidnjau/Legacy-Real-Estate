@@ -19,7 +19,7 @@ services:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -37,7 +37,7 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     ports:
-      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_HOST_PORT:-15672}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
@@ -52,8 +52,14 @@ services:
       DJANGO_DEBUG: "1"
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,core
       PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-http://localhost:${WEBSITE_HOST_PORT:-3001}}
-      CORS_ALLOWED_ORIGINS: http://localhost:3000,http://localhost:3001
+      CORS_ALLOWED_ORIGINS: http://localhost:3000,http://localhost:3001,http://localhost:${WEBSITE_HOST_PORT:-3001}
       AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND:-users.sms.ConsoleSMSBackend}
+      WHATSAPP_DEMO_CARETAKER_PHONE_1: ${WHATSAPP_DEMO_CARETAKER_PHONE_1:-}
+      WHATSAPP_DEMO_CARETAKER_PHONE_2: ${WHATSAPP_DEMO_CARETAKER_PHONE_2:-}
+      WHATSAPP_DEMO_TENANT_PHONE_1: ${WHATSAPP_DEMO_TENANT_PHONE_1:-}
+      WHATSAPP_DEMO_TENANT_PHONE_2: ${WHATSAPP_DEMO_TENANT_PHONE_2:-}
+      DEMO_LANDLORD_NAIROBI_PHONE: ${DEMO_LANDLORD_NAIROBI_PHONE:-}
+      LOCAL_DEMO_PASSWORD: ${LOCAL_DEMO_PASSWORD:-}
       SOFTLINK_SMS_API_URL: ${SOFTLINK_SMS_API_URL:-https://api.softlinksms.co.ke/api/v1/sms}
       SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY:-}
       SOFTLINK_SMS_TRAFFIC_CLASS: ${SOFTLINK_SMS_TRAFFIC_CLASS:-promotional}
@@ -74,7 +80,7 @@ services:
       OBJECT_STORAGE_AUTO_CREATE_BUCKET: "1"
     command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${CORE_HOST_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -218,6 +224,7 @@ services:
       - website_node_modules:/workspace/apps/website/node_modules
     environment:
       COREPACK_HOME: /corepack-cache
+      NEXT_DIST_DIR: ${NEXT_DIST_DIR:-.next}
       NEXT_PUBLIC_API_MODE: local
       NEXT_PUBLIC_API_BASE_URL: http://core:8000/api/v1
     ports:
@@ -229,8 +236,8 @@ services:
   mailpit:
     image: axllent/mailpit:latest
     ports:
-      - "127.0.0.1:8025:8025"
-      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:${MAILPIT_WEB_HOST_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
 
   minio:
     image: local/minio:RELEASE.2025-10-15T17-29-55Z
@@ -244,8 +251,8 @@ services:
       MINIO_ROOT_USER: localminio
       MINIO_ROOT_PASSWORD: local-only-change-before-sharing
     ports:
-      - "127.0.0.1:9000:9000"
-      - "127.0.0.1:9001:9001"
+      - "127.0.0.1:${MINIO_HOST_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
     healthcheck:
