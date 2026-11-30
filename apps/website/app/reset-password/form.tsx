@@ -3,7 +3,8 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Building2, Lock, ArrowRight, CheckCircle, Eye, EyeOff } from 'lucide-react';
+import { Lock, ArrowRight, CheckCircle, Eye, EyeOff } from 'lucide-react';
+import { AgencyMark } from '../../components/brand/AgencyBrand';
 
 export default function ResetPasswordForm() {
   const router = useRouter();
@@ -73,10 +74,10 @@ export default function ResetPasswordForm() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 py-12">
+    <div className="min-h-screen bg-transparent flex items-center justify-center p-4 pb-12 pt-24">
       <div className="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
-        <div className="bg-slate-900 p-8 text-center">
-          <Building2 className="w-12 h-12 text-emerald-400 mx-auto mb-4" />
+        <div className="bg-[#123b2c] p-8 text-center">
+          <span className="mx-auto mb-4 inline-flex"><AgencyMark /></span>
           <h1 className="text-2xl font-bold text-white tracking-tight">Create New Password</h1>
           <p className="text-slate-400 mt-2 text-sm">Enter your new password below to regain access to your account.</p>
         </div>
@@ -154,7 +155,7 @@ export default function ResetPasswordForm() {
               <button
                 type="submit"
                 disabled={isLoading || !passwords.password || !passwords.confirmPassword}
-                className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 px-4 rounded-lg transition-colors disabled:opacity-70"
+                className="w-full flex items-center justify-center gap-2 bg-[#123b2c] hover:bg-[#0e3024] text-white font-bold py-3 px-4 rounded-lg transition-colors disabled:opacity-70"
               >
                 {isLoading ? 'Resetting Password...' : 'Reset Password'}
                 {!isLoading && <ArrowRight size={18} />}

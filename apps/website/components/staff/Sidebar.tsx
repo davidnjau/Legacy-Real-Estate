@@ -15,6 +15,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import { ResponsivePortalSidebar } from '../ui/ResponsivePortalSidebar';
+import { AgencyMark } from '../brand/AgencyBrand';
 
 interface StaffSidebarProps {
   userRole?: string;
@@ -56,10 +57,11 @@ export function StaffSidebar({ userRole = 'Operations Staff' }: StaffSidebarProp
       <div className="flex items-center justify-between border-b border-emerald-900/50 p-5 shrink-0">
         <div>
           <div className="flex items-center gap-2">
-            <span className="grid h-8 w-8 place-items-center rounded-xl bg-emerald-400 text-[#102820] font-black text-sm">
-              L
+            <AgencyMark size="small" />
+            <span>
+              <span className="block text-sm font-bold tracking-tight text-white">Legacy Agency</span>
+              <span className="block text-[8px] font-semibold uppercase tracking-[0.12em] text-emerald-100/70">Property, in good hands</span>
             </span>
-            <span className="text-lg font-bold tracking-tight text-white">Legacy Agency</span>
           </div>
           <p className="mt-1 text-xs text-emerald-200/80 font-medium truncate max-w-[200px]">
             {userRole}

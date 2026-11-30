@@ -6,7 +6,6 @@ import { useRouter } from 'next/navigation';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   ArrowRight,
-  Building2,
   Download,
   Eye,
   EyeOff,
@@ -14,6 +13,7 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
+import { AuthPageFrame } from '../../components/auth/AuthPageFrame';
 import {
   getDjangoHomePath,
   getDjangoWorkspaceOptions,
@@ -66,6 +66,12 @@ export default function LoginPage() {
   const [recoveryRoles, setRecoveryRoles] = useState<string[]>([]);
   const [recoveryStaffStepUpRequired, setRecoveryStaffStepUpRequired] = useState(false);
   const verificationInFlight = useRef(false);
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('mode') === 'phone-otp') {
+      setLoginMode('phone-otp');
+    }
+  }, []);
 
   useEffect(() => {
     if (resendSeconds <= 0) return;
@@ -159,9 +165,7 @@ export default function LoginPage() {
         body: JSON.stringify({ phone: identifier }),
       });
       if (response.status === 404) {
-        throw new Error(
-          'The phone sign-in service is unavailable. If your landlord account is still awaiting activation, use the existing activation code below.',
-        );
+        throw new Error('The phone sign-in service is unavailable. Please try again later.');
       }
       requireJsonResponse(response);
       const payload: AuthResponse = await response.json();
@@ -250,7 +254,7 @@ export default function LoginPage() {
 
   const downloadRecoveryCodes = () => {
     const contents = [
-      'Legacy Real Estate MFA recovery codes',
+      'Legacy Agency MFA recovery codes',
       'Each code can be used once. Store this file securely.',
       '',
       ...recoveryCodes,
@@ -269,42 +273,26 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="min-h-screen bg-[#f4f7f5] text-slate-900">
+    <AuthPageFrame>
+    <main className="min-h-screen bg-transparent pt-20 text-slate-900">
       <div className="mx-auto grid min-h-screen max-w-6xl items-center gap-10 px-4 py-10 lg:grid-cols-[1fr_0.85fr] lg:px-8">
-        <section className="hidden rounded-3xl bg-[#102820] p-10 text-white shadow-xl lg:block">
-          <Link href="/" className="inline-flex items-center gap-3" aria-label="Legacy Real Estate home">
-            <span className="grid h-11 w-11 place-items-center rounded-2xl bg-emerald-400 text-[#102820]">
-              <Building2 size={23} />
-            </span>
-            <span>
-              <span className="block text-sm font-bold tracking-wide">LEGACY</span>
-              <span className="block text-[10px] uppercase tracking-[0.24em] text-emerald-100/65">Real Estate Agency</span>
-            </span>
-          </Link>
+        <section className="auth-story hidden rounded-3xl p-10 text-white shadow-xl lg:block">
           <div className="mt-20 max-w-lg">
             <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3.5 py-1 text-xs font-semibold text-emerald-300">
               <ShieldCheck size={14} /> Secure, role-based access
             </span>
-            <h1 className="mt-6 text-4xl font-bold tracking-tight">One account. The right workspace.</h1>
+            <h1 className="mt-6 text-4xl font-bold tracking-tight">Property, in good hands.</h1>
             <p className="mt-4 text-sm leading-7 text-emerald-50/80">
-              Sign in with your assigned account. Your role determines which portal you can access.
-              Directors and finance roles complete authenticator verification before entry.
+              A connected place for the people who own, manage and care for every home.
+              Sign in to continue to the workspace that fits your role.
             </p>
           </div>
           <p className="mt-20 border-t border-white/10 pt-5 text-xs text-emerald-100/60">
-            © 2026 Legacy Real Estate Agency · Nairobi & Nakuru
+            Secure access for teams and residents across Nairobi and Nakuru.
           </p>
         </section>
 
         <section className="mx-auto w-full max-w-md">
-          <div className="mb-6 text-center lg:hidden">
-            <Link href="/" className="inline-flex items-center gap-3">
-              <span className="grid h-10 w-10 place-items-center rounded-xl bg-[#123b2c] text-emerald-200">
-                <Building2 size={21} />
-              </span>
-              <span className="text-sm font-bold">LEGACY REAL ESTATE</span>
-            </Link>
-          </div>
           <div className="rounded-3xl border border-slate-200/80 bg-white p-7 shadow-sm sm:p-9">
             {recoveryCodes.length > 0 ? (
               <div className="space-y-5">
@@ -468,7 +456,7 @@ export default function LoginPage() {
                       />
                     </label>
                     <p className="text-xs leading-5 text-slate-500">
-                      We’ll send a one-time sign-in code by SMS. This device stays signed in for up to 12 hours.
+                      Enter the phone number recorded with your tenancy or landlord account. We’ll text you a one-time code to sign in.
                     </p>
                     <button
                       type="submit"
@@ -478,15 +466,6 @@ export default function LoginPage() {
                       {isLoading ? 'Sending code…' : 'Send sign-in code'}
                       <ArrowRight size={16} />
                     </button>
-                    <div className="text-center text-sm text-slate-600">
-                      Activating a tenant or landlord account?{' '}
-                      <Link
-                        href={`/activate?phone=${encodeURIComponent(identifier)}`}
-                        className="font-semibold text-emerald-800 underline"
-                      >
-                        Enter your activation code
-                      </Link>
-                    </div>
                   </form>
                 ) : (
                 <form onSubmit={handleSubmit} className="space-y-4">
@@ -545,10 +524,11 @@ export default function LoginPage() {
           <p className="mt-5 text-center text-xs text-slate-500">
             Need an account? Contact your agency or property manager.
             <span className="mx-2">·</span>
-            <Link href="/" className="font-semibold text-emerald-800 hover:underline">Home</Link>
+            <Link href="/" className="font-semibold text-emerald-800 hover:underline">Website</Link>
           </p>
         </section>
       </div>
     </main>
+    </AuthPageFrame>
   );
 }

@@ -1,15 +1,14 @@
 """Conversational WhatsApp flows (Phase 2).
 
-Routes inbound webhook messages: ID and SMS verification link a WhatsApp
-number to tenant or caretaker records, then role-scoped menus serve their
-approved self-service workflows.
+Routes inbound webhook messages: registered-phone and SMS verification link a
+WhatsApp number to tenant or caretaker records, then role-scoped menus serve
+their approved self-service workflows.
 
 Session replies here are free-form interactive messages, allowed because an
 inbound customer message always opens Meta's 24-hour service window. Outbound
 notifications outside that window stay on the Phase 1 template queue.
 """
 
-import hashlib
 import json
 import logging
 import uuid
@@ -21,8 +20,6 @@ from urllib.request import Request, urlopen
 from botocore.exceptions import BotoCoreError
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.contrib.auth import get_user_model
-from django.contrib.auth.models import Group
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import DatabaseError, transaction
 from django.db.models import Q
@@ -37,14 +34,12 @@ from users.models import (
     ConversationState,
     Invoice,
     Landlord,
-    LandlordActivationChallenge,
     MaintenanceQuotation,
     MaintenanceTicket,
     MaintenanceTicketComment,
     MeterReadingDraft,
     MoveInChecklistItem,
     MoveInPackage,
-    MoveInSettlement,
     MoveOutNotice,
     Payment,
     PaymentAllocation,
@@ -71,8 +66,6 @@ from users.payment_allocations import (
 )
 from users.roles import (
     CARETAKER_ROLE,
-    LANDLORD_PORTAL_ROLE,
-    TENANT_PORTAL_ROLE,
     has_role,
 )
 from users.sms import queue_template_sms
@@ -251,155 +244,11 @@ def _fetch_media(media_id: str) -> tuple[bytes, str]:
 # ---------------------------------------------------------------------------
 
 
-def _normalise_id_number(value: str) -> str:
-    return "".join(value.split()).upper()
-
-
-def _match_identities(id_number: str):
-    """Match an ID to tenant, landlord, and caretaker identities."""
-    normalised = _normalise_id_number(id_number)
-    # Tolerate separator mix-ups: LL_889900 and LL889900 match LL-889900.
-    variants = {
-        normalised,
-        normalised.replace("_", "-"),
-        normalised.replace("-", "_"),
-    }
-
-    def _match(field):
-        query = Q()
-        for variant in variants:
-            query |= Q(**{f"{field}__iexact": variant})
-        return query
-
-    tenant = (
-        Tenant.objects.filter(
-            _match("national_id_or_passport"),
-            portal_user__is_active=True,
-            tenancies__status=Tenancy.STATUS_ACTIVE,
-        )
-        .distinct()
-        .order_by("-created_at")
-        .first()
-    )
-    if tenant is None:
-        tenant = (
-            Tenant.objects.filter(
-                _match("national_id_or_passport"),
-                Q(tenancies__status=Tenancy.STATUS_ACTIVE)
-                | Q(activation_challenges__used_at__isnull=True),
-            )
-            .distinct()
-            .order_by("-created_at")
-            .first()
-        )
-
-    landlord = (
-        Landlord.objects.filter(_match("id_or_registration_number"))
-        .order_by("-created_at")
-        .first()
-    )
-    caretaker_user = None
-    profile = (
-        UserProfile.objects.filter(_match("id_or_registration_number"))
-        .select_related("user")
-        .first()
-    )
-    if (
-        profile is not None
-        and profile.user.is_active
-        and has_role(profile.user, CARETAKER_ROLE)
-    ):
-        caretaker_user = profile.user
-    return tenant, landlord, caretaker_user
-
-
-def _matches_activation_code(raw_code: str, stored_hash: str | None) -> bool:
-    """Validate an activation OTP against SHA-256 or Django password hashes."""
-    if not stored_hash:
-        return False
-    if hashlib.sha256(raw_code.encode("utf-8")).hexdigest() == stored_hash:
-        return True
-    return check_password(raw_code, stored_hash)
-
-
 def _activate_tenant_via_whatsapp(tenant: Tenant, existing_user=None):
-    """Ensure an onboarded or migrated tenant has an active portal user and role."""
-    from users.views import _agency_account_membership
+    """Activate a tenant only after verifying the registered phone by SMS."""
+    from users.views import _activate_tenant_from_phone_otp
 
-    now = timezone.now()
-    user_model = get_user_model()
-    user = existing_user or tenant.portal_user
-    email = (tenant.email or "").strip().lower()
-    if user is None:
-        username = email or tenant.phone
-        user = user_model.objects.filter(
-            Q(username__iexact=username)
-            | (Q(email__iexact=email) if email else Q(pk__isnull=True))
-        ).first()
-        if user is None:
-            user = user_model.objects.create_user(
-                username=username,
-                email=email,
-                is_active=True,
-            )
-        else:
-            user.is_active = True
-        user.set_unusable_password()
-        user.save(update_fields=["is_active", "password"])
-    else:
-        update_fields = []
-        if not user.is_active:
-            user.is_active = True
-            update_fields.append("is_active")
-        if existing_user is None and user.has_usable_password():
-            user.set_unusable_password()
-            update_fields.append("password")
-        if not user.email and email:
-            user.email = email
-            update_fields.append("email")
-        if update_fields:
-            user.save(update_fields=update_fields)
-
-    profile = UserProfile.objects.filter(user=user).first()
-    if profile is None:
-        profile = UserProfile.objects.create(
-            user=user,
-            name=tenant.name,
-            phone=tenant.phone,
-            id_or_registration_number=tenant.national_id_or_passport,
-        )
-    profile.branches.add(tenant.branch)
-
-    tenant_fields = ["updated_at"]
-    if tenant.portal_user_id != user.pk:
-        tenant.portal_user = user
-        tenant_fields.append("portal_user")
-    if tenant.is_provisional:
-        tenant.is_provisional = False
-        tenant_fields.append("is_provisional")
-    if tenant.phone_verified_at is None:
-        tenant.phone_verified_at = now
-        tenant_fields.append("phone_verified_at")
-    if len(tenant_fields) > 1:
-        tenant.save(update_fields=tenant_fields)
-
-    tenant_portal_role, _ = Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)
-    user.groups.add(tenant_portal_role)
-    membership = _agency_account_membership(profile, user, tenant.branch.agency)
-    membership.branches.add(tenant.branch)
-    membership.roles.add(tenant_portal_role)
-
-    MoveInSettlement.objects.filter(
-        tenant=tenant,
-        status__in={
-            MoveInSettlement.STATUS_PAID,
-            MoveInSettlement.STATUS_MOVE_IN_PENDING,
-        },
-    ).update(
-        status=MoveInSettlement.STATUS_ACTIVE,
-        activated_at=now,
-    )
-    return user
+    return _activate_tenant_from_phone_otp(tenant, existing_user)
 
 
 def _complete_whatsapp_contact_verification(
@@ -444,8 +293,6 @@ def _roles(contact: WhatsAppContact) -> list[str]:
         roles.append(ROLE_TENANT)
     if contact.user_id and has_role(contact.user, CARETAKER_ROLE):
         roles.append(ROLE_CARETAKER)
-    if contact.user_id and has_role(contact.user, LANDLORD_PORTAL_ROLE):
-        roles.append(ROLE_LANDLORD)
     return roles
 
 
@@ -468,138 +315,78 @@ def _prompt_for_id(contact: WhatsAppContact, state: ConversationState) -> None:
     _save_state(state)
     send_text(
         contact.wa_id,
-        "Welcome to Legacy Real Estate! 🔐 To link this WhatsApp number to "
-        "your tenant, landlord, or caretaker account, reply with the National ID or "
-        "passport number recorded with the agency.",
+        "Welcome to Legacy Agency! 🔐 Tenants and caretakers: reply with the "
+        "registered phone number. Landlords can sign in "
+        "through the portal at legacyagency.co.ke/login.",
     )
 
 
-def _handle_verification_reply(contact, state, text):
-    now = timezone.now()
-    if contact.locked_until and contact.locked_until > now:
-        send_text(
-            contact.wa_id,
-            "Too many failed attempts. Please try again later or contact the office.",
-        )
-        return
-    candidate = _normalise_id_number(text)
-    # Greetings and chatter must not burn verification attempts — only
-    # plausible ID numbers (6+ characters including at least one digit)
-    # count toward the lockout.
-    if (
-        not candidate
-        or len(candidate) < 6
-        or len(candidate) > 100
-        or not any(ch.isdigit() for ch in candidate)
-    ):
-        send_text(
-            contact.wa_id,
-            "Reply with the National ID or passport number recorded with the agency.",
-        )
-        return
-    tenant, landlord, caretaker_user = _match_identities(candidate)
-    if tenant is None and caretaker_user is None and landlord is None:
-        contact.failed_verifications += 1
-        if contact.failed_verifications >= MAX_VERIFICATION_ATTEMPTS:
-            contact.locked_until = now + timedelta(hours=VERIFICATION_LOCK_HOURS)
-            contact.failed_verifications = 0
-            message = (
-                "That ID number does not match our records. Verification is "
-                "paused for 24 hours — please contact the office if you need help."
-            )
-        else:
-            message = (
-                "That ID number does not match our records. Please check it and try again."
-            )
-        contact.save(update_fields=["failed_verifications", "locked_until", "updated_at"])
-        _audit("whatsapp.verification_failed", {"contact_id": contact.pk})
-        send_text(contact.wa_id, message)
-        return
-
-    id_number_hash = hashlib.sha256(candidate.lower().encode("utf-8")).hexdigest()
-    if tenant is None and caretaker_user is None and landlord is not None:
-        if landlord.portal_user_id and landlord.portal_user.is_active:
-            user = landlord.portal_user
-            phone = landlord.phone
-        else:
-            activation_challenge = (
-                LandlordActivationChallenge.objects.filter(
-                    landlord=landlord,
-                    expires_at__gt=now,
-                )
-                .order_by("-created_at")
-                .first()
-            )
-            if activation_challenge is None:
-                send_text(
-                    contact.wa_id,
-                    "Your landlord account is not ready to activate. Ask your Property Officer to resend the activation code.",
-                )
-                return
-            state.state = {
-                "flow": "verify",
-                "step": "awaiting_otp",
-                "landlord_activation_challenge_id": str(activation_challenge.pk),
-                "landlord_id": landlord.pk,
-                "id_number_hash": id_number_hash,
-            }
-            _save_state(state)
-            phone_suffix = landlord.phone[-4:] if landlord.phone else ""
-            send_text(
-                contact.wa_id,
-                f"Thank you, {landlord.name}. Reply with the 6-digit activation code sent to your mobile number ending in {phone_suffix}.",
-            )
-            return
-    else:
-        user = tenant.portal_user if tenant else caretaker_user
-        phone = tenant.phone if tenant else getattr(
-            getattr(user, "profile", None), "phone", ""
-        )
-
-    activation_challenge = (
-        TenantActivationChallenge.objects.filter(
-            tenant=tenant,
-            used_at__isnull=True,
-            expires_at__gt=now,
-        )
-        .order_by("-created_at")
-        .first()
-        if tenant is not None and (tenant.portal_user is None or not tenant.portal_user.is_active)
-        else None
+def _handle_residential_phone_reply(contact, state, raw_phone):
+    from users.views import (
+        _normalize_ke_phone,
+        _pending_residential_account,
+        _residential_roles_for_user,
     )
-    if activation_challenge is not None:
-        state.state = {
-            "flow": "verify",
-            "step": "awaiting_otp",
-            "tenant_id": tenant.pk,
-            "user_id": tenant.portal_user_id,
-            "activation_challenge_id": activation_challenge.pk,
-            "id_number_hash": id_number_hash,
-        }
-        _save_state(state)
-        phone_suffix = tenant.phone[-4:] if tenant.phone else ""
-        send_text(
-            contact.wa_id,
-            f"Thank you, {tenant.name}. Reply here with the 6-digit activation OTP sent to your mobile number ending in {phone_suffix}.",
-        )
-        return
-
-    if not phone:
-        send_text(
-            contact.wa_id,
-            "We could not find a registered mobile number for this account. Contact the office to update your details.",
-        )
-        return
-    from users.views import _normalize_ke_phone
 
     try:
-        phone = _normalize_ke_phone(phone)
+        phone = _normalize_ke_phone(raw_phone)
     except ValueError:
+        return False
+
+    target, candidate_count = _pending_residential_account(phone)
+    profile = (
+        UserProfile.objects.filter(phone=phone, user__is_active=True)
+        .select_related("user")
+        .first()
+    )
+    user = profile.user if profile else None
+    if user is not None and (
+        not _residential_roles_for_user(user)
+        and not has_role(user, CARETAKER_ROLE)
+    ):
+        user = None
+
+    tenant = None
+    if candidate_count > 1:
+        target = None
+        user = None
+    elif target is not None:
+        purpose, account, target_user = target
+        if purpose == PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION:
+            user = target_user
+            tenant = account
+        else:
+            send_text(
+                contact.wa_id,
+                "Landlord WhatsApp access is not available yet. Please sign in "
+                "through the Legacy Agency portal using your registered phone number.",
+            )
+            return True
+    elif user is not None:
+        tenant = Tenant.objects.filter(
+            portal_user=user,
+            phone=phone,
+            tenancies__status=Tenancy.STATUS_ACTIVE,
+        ).distinct().first()
+        if tenant is None and not has_role(user, CARETAKER_ROLE):
+            user = None
+
+    if candidate_count > 1 or (user is None and tenant is None):
+        if Landlord.objects.filter(phone=phone).exists():
+            send_text(
+                contact.wa_id,
+                "Landlord WhatsApp access is not available yet. Please sign in "
+                "through the Legacy Agency portal using your registered phone number.",
+            )
+            return True
         send_text(
             contact.wa_id,
-            "We could not verify the registered mobile number. Contact the office to update your details.",
+            "We could not match that number to an active tenant or caretaker account. "
+            "Check the registered phone or contact the office.",
         )
-        return
+        return True
+
+    now = timezone.now()
     recent_challenge = PhoneOTPChallenge.objects.filter(
         phone=phone,
         purpose=PhoneOTPChallenge.PURPOSE_WHATSAPP_VERIFICATION,
@@ -611,9 +398,10 @@ def _handle_verification_reply(contact, state, text):
     if recent_challenge:
         send_text(
             contact.wa_id,
-            "A verification code was recently sent to your registered mobile number. Enter that code here.",
+            "A code was recently sent to your registered phone. Enter that six-digit "
+            "code here, or wait before requesting another.",
         )
-        return
+        return True
 
     from secrets import randbelow
 
@@ -632,217 +420,47 @@ def _handle_verification_reply(contact, state, text):
         "tenant_id": tenant.pk if tenant else None,
         "user_id": user.pk if user else None,
         "challenge_id": challenge.pk,
-        "id_number_hash": id_number_hash,
     }
     _save_state(state)
     try:
         queue_template_sms(
             phone,
-            "whatsapp_verification_code",
+            "login_verification_code",
             {"code": code},
             expires_at=challenge.expires_at,
         )
-    except (
-        ImproperlyConfigured,
-        RuntimeError,
-        ValueError,
-        OSError,
-    ):
+    except (ImproperlyConfigured, RuntimeError, ValueError, OSError):
         challenge.consumed_at = timezone.now()
         challenge.save(update_fields=["consumed_at"])
         state.state = {"flow": "verify", "step": "awaiting_id"}
         _save_state(state)
-        logger.exception("Could not queue a WhatsApp identity verification SMS.")
+        logger.exception("Could not queue a WhatsApp account verification code.")
         send_text(
             contact.wa_id,
             "We could not send a verification code right now. Please try again later.",
         )
+        return True
+
+    send_text(
+        contact.wa_id,
+        f"We sent a six-digit code to the registered phone ending in {phone[-4:]}. "
+        "Reply here with that code to link your WhatsApp account and continue.",
+    )
+    return True
+
+
+def _handle_verification_reply(contact, state, text):
+    if _handle_residential_phone_reply(contact, state, text):
         return
     send_text(
         contact.wa_id,
-        f"We sent a six-digit verification code to the registered mobile number ending in {phone[-4:]}. Reply here with that code. It expires in five minutes.",
+        "Enter the registered phone number, including its country code.",
     )
 
 
 def _handle_verification_otp(contact, state, text):
     if not text.isascii() or not text.isdigit() or len(text) != 6:
         send_text(contact.wa_id, "Reply with the six-digit SMS code.")
-        return
-
-    landlord_activation_challenge_id = state.state.get("landlord_activation_challenge_id")
-    if landlord_activation_challenge_id:
-        activation_error = ""
-        landlord = None
-        user = None
-        with transaction.atomic():
-            challenge = (
-                LandlordActivationChallenge.objects.select_for_update(of=("self",))
-                .select_related(
-                    "landlord__portal_user",
-                    "landlord__branch__agency",
-                    "existing_user__profile",
-                )
-                .filter(pk=landlord_activation_challenge_id)
-                .first()
-            )
-            if challenge is None:
-                activation_error = "unavailable"
-            elif challenge.is_expired() or challenge.attempts >= settings.AUTH_MFA_MAX_ATTEMPTS:
-                challenge.delete()
-                activation_error = "expired"
-            elif not _matches_activation_code(text.strip(), challenge.code_hash):
-                challenge.attempts += 1
-                if challenge.attempts >= settings.AUTH_MFA_MAX_ATTEMPTS:
-                    challenge.delete()
-                else:
-                    challenge.save(update_fields=["attempts"])
-                activation_error = "invalid"
-            else:
-                landlord = challenge.landlord
-                identity_hash = hashlib.sha256(
-                    _normalise_id_number(landlord.id_or_registration_number)
-                    .lower()
-                    .encode("utf-8")
-                ).hexdigest()
-                if identity_hash != state.state.get("id_number_hash"):
-                    challenge.attempts += 1
-                    challenge.save(update_fields=["attempts"])
-                    activation_error = "identity"
-                elif challenge.existing_user_id:
-                    user = challenge.existing_user
-                    profile = getattr(user, "profile", None)
-                    if (
-                        landlord.portal_user_id is not None
-                        or not user.is_active
-                        or profile is None
-                        or profile.phone != landlord.phone
-                        or profile.id_or_registration_number.strip().casefold()
-                        != landlord.id_or_registration_number.strip().casefold()
-                        or (user.email or "").strip().casefold()
-                        != landlord.email.strip().casefold()
-                    ):
-                        activation_error = "unavailable"
-                else:
-                    user = landlord.portal_user
-                    profile = getattr(user, "profile", None) if user else None
-                    if user is None or user.is_active:
-                        activation_error = "unavailable"
-                    elif profile is None:
-                        activation_error = "profile"
-
-                if not activation_error:
-                    if challenge.existing_user_id:
-                        landlord.portal_user = user
-                        landlord.save(update_fields=["portal_user", "updated_at"])
-                    else:
-                        user.set_unusable_password()
-                        user.is_active = True
-                        user.save(update_fields=["password", "is_active"])
-                    role, _ = Group.objects.get_or_create(name=LANDLORD_PORTAL_ROLE)
-                    user.groups.add(role)
-                    from users.views import _agency_account_membership
-
-                    membership = _agency_account_membership(
-                        profile,
-                        user,
-                        landlord.branch.agency,
-                    )
-                    profile.branches.add(landlord.branch)
-                    membership.branches.add(landlord.branch)
-                    membership.roles.add(role)
-                    LandlordActivationChallenge.objects.filter(
-                        landlord=landlord
-                    ).delete()
-
-        if activation_error:
-            if activation_error == "expired":
-                state.state = {"flow": "verify", "step": "awaiting_id"}
-                _save_state(state)
-                message = "This activation code has expired. Ask the office to resend it."
-            elif activation_error == "identity":
-                message = "The identity record no longer matches this activation. Contact the office for help."
-            elif activation_error == "unavailable":
-                message = "This landlord account is no longer available for activation. Contact the office."
-            elif activation_error == "profile":
-                message = "The landlord account profile is incomplete. Contact the office for help."
-            else:
-                message = "That activation code is incorrect. Please try again."
-            send_text(contact.wa_id, message)
-            return
-        if landlord is None or user is None:
-            state.state = {"flow": "verify", "step": "awaiting_id"}
-            _save_state(state)
-            send_text(contact.wa_id, "This activation code is no longer available. Ask the office to resend it.")
-            return
-        _audit("landlord_activation.completed_whatsapp", {
-            "challenge_id": str(landlord_activation_challenge_id),
-            "landlord_id": landlord.pk,
-            "user_id": user.pk,
-        })
-        _complete_whatsapp_contact_verification(
-            contact,
-            state,
-            user,
-            None,
-            welcome_message=f"✅ Welcome, {landlord.name}! Your landlord account is active and your WhatsApp number is verified.",
-        )
-        return
-
-    activation_challenge_id = state.state.get("activation_challenge_id")
-    if activation_challenge_id:
-        try:
-            activation_challenge = TenantActivationChallenge.objects.select_for_update(
-                of=("self",)
-            ).select_related("tenant__branch__agency", "existing_user").get(
-                pk=activation_challenge_id,
-                used_at__isnull=True,
-            )
-        except (TenantActivationChallenge.DoesNotExist, ValueError):
-            state.state = {}
-            _save_state(state)
-            send_text(contact.wa_id, "This activation code is no longer available. Send your ID number to start again.")
-            return
-        if not activation_challenge.is_usable:
-            activation_challenge.used_at = timezone.now()
-            activation_challenge.save(update_fields=["used_at"])
-            state.state = {"flow": "verify", "step": "awaiting_id"}
-            _save_state(state)
-            send_text(contact.wa_id, "This activation code has expired. Send your ID number to request a new code.")
-            return
-        if not _matches_activation_code(text.strip(), activation_challenge.code_hash):
-            activation_challenge.failed_attempts += 1
-            if activation_challenge.failed_attempts >= settings.AUTH_MFA_MAX_ATTEMPTS:
-                activation_challenge.expires_at = timezone.now()
-                activation_challenge.save(update_fields=["failed_attempts", "expires_at"])
-                state.state = {"flow": "verify", "step": "awaiting_id"}
-                _save_state(state)
-                send_text(contact.wa_id, "Too many incorrect codes. Send your ID number to start again.")
-            else:
-                activation_challenge.save(update_fields=["failed_attempts"])
-                send_text(contact.wa_id, "That code is incorrect. Please try again.")
-            return
-        if activation_challenge.existing_user is not None and not activation_challenge.existing_user.is_active:
-            state.state = {}
-            _save_state(state)
-            send_text(contact.wa_id, "This account is unavailable for WhatsApp. Contact the office for help.")
-            return
-
-        tenant = activation_challenge.tenant
-        user = _activate_tenant_via_whatsapp(tenant, existing_user=activation_challenge.existing_user)
-        activation_challenge.used_at = timezone.now()
-        activation_challenge.save(update_fields=["used_at"])
-        _audit("tenant_activation.completed_whatsapp", {
-            "challenge_id": activation_challenge.pk,
-            "tenant_id": tenant.pk,
-            "user_id": user.pk,
-        })
-        _complete_whatsapp_contact_verification(
-            contact,
-            state,
-            user,
-            tenant,
-            welcome_message=f"✅ Welcome to Legacy Real Estate, {tenant.name}! Your account is now active and your WhatsApp number is verified.",
-        )
         return
 
     challenge_id = state.state.get("challenge_id")
@@ -855,14 +473,14 @@ def _handle_verification_otp(contact, state, text):
     except (PhoneOTPChallenge.DoesNotExist, ValueError):
         state.state = {}
         _save_state(state)
-        send_text(contact.wa_id, "This verification code is no longer available. Send your ID number to start again.")
+        send_text(contact.wa_id, "This verification code is no longer available. Send your registered phone number to start again.")
         return
     if not challenge.is_usable or challenge.attempts >= settings.AUTH_SMS_MAX_ATTEMPTS:
         challenge.consumed_at = timezone.now()
         challenge.save(update_fields=["consumed_at"])
         state.state = {"flow": "verify", "step": "awaiting_id"}
         _save_state(state)
-        send_text(contact.wa_id, "This verification code has expired. Send your ID number to start again.")
+        send_text(contact.wa_id, "This verification code has expired. Send your registered phone number to start again.")
         return
     if not check_password(text, challenge.code_hash):
         challenge.attempts += 1
@@ -871,10 +489,22 @@ def _handle_verification_otp(contact, state, text):
             challenge.save(update_fields=["attempts", "consumed_at"])
             state.state = {"flow": "verify", "step": "awaiting_id"}
             _save_state(state)
-            send_text(contact.wa_id, "Too many incorrect codes. Send your ID number to start again.")
+            send_text(contact.wa_id, "Too many incorrect codes. Send your registered phone number to start again.")
         else:
             challenge.save(update_fields=["attempts"])
             send_text(contact.wa_id, "That code is incorrect. Please try again.")
+        return
+
+    if challenge.landlord is not None:
+        challenge.consumed_at = timezone.now()
+        challenge.save(update_fields=["consumed_at"])
+        state.state = {}
+        _save_state(state)
+        send_text(
+            contact.wa_id,
+            "Landlord WhatsApp access is not available yet. Please sign in "
+            "through the Legacy Agency portal.",
+        )
         return
 
     tenant = challenge.tenant
@@ -887,7 +517,18 @@ def _handle_verification_otp(contact, state, text):
             _save_state(state)
             send_text(contact.wa_id, "This account is unavailable for WhatsApp. Contact the office for help.")
             return
-        user = _activate_tenant_via_whatsapp(tenant)
+        try:
+            user = _activate_tenant_via_whatsapp(tenant, user)
+        except (DatabaseError, ValidationError, ValueError):
+            challenge.consumed_at = timezone.now()
+            challenge.save(update_fields=["consumed_at"])
+            state.state = {}
+            _save_state(state)
+            send_text(
+                contact.wa_id,
+                "We could not verify this tenant account. Contact the office for help.",
+            )
+            return
         TenantActivationChallenge.objects.filter(
             tenant=tenant,
             used_at__isnull=True,
@@ -4799,8 +4440,9 @@ def _start_issue_flow(contact, state):
     if contact.tenant.portal_user_id is None:
         send_text(
             contact.wa_id,
-            "Please activate your tenant portal account first — ask the office "
-            "for your activation link — then report issues right here.",
+            "Your tenant portal account is not linked yet. Contact the office to "
+            "confirm onboarding. Once linked, sign in with your registered phone "
+            "number and one-time code, then report issues here.",
         )
         return
     state.state = {"flow": "issue", "step": "category"}

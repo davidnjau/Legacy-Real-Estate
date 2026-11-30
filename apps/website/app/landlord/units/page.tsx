@@ -142,6 +142,7 @@ export default function UnitsAndTenants() {
     tenantName: '',
     tenantEmail: '',
     tenantPhone: '',
+    nationalIdOrPassport: '',
     expectedMoveInDate: '',
     deposit: '8000',
     rent: '',
@@ -289,6 +290,7 @@ export default function UnitsAndTenants() {
       tenantName: '',
       tenantEmail: '',
       tenantPhone: '',
+      nationalIdOrPassport: '',
       expectedMoveInDate: localToday,
       deposit: String(unit.securityDeposit || 0),
       rent: String(unit.rentAmount || ''),
@@ -310,6 +312,7 @@ export default function UnitsAndTenants() {
           tenantName: settlementForm.tenantName,
           tenantEmail: settlementForm.tenantEmail,
           tenantPhone: settlementForm.tenantPhone,
+          nationalIdOrPassport: settlementForm.nationalIdOrPassport,
           expectedMoveInDate: settlementForm.expectedMoveInDate,
           depositAmount: settlementForm.deposit,
           rentAmount: settlementForm.rent,
@@ -346,8 +349,8 @@ export default function UnitsAndTenants() {
       const data = await response.json();
       if (!response.ok) { window.alert(data.error || 'Unable to record payment.'); return; }
       setPaymentForm({ amount: '', reference: '' }); await fetchSettlements();
-      if (data.bookingConfirmed && !data.activationReady) window.alert('Deposit received. The unit is now booked; collect the remaining move-in balance before sending the tenant activation code.');
-      if (data.activationReady) window.alert('Move-in balance cleared. The tenant activation code can now be sent by SMS.');
+      if (data.bookingConfirmed && !data.activationReady) window.alert('Deposit received. The unit is now booked; collect the remaining move-in balance before sending the tenant welcome SMS.');
+      if (data.activationReady) window.alert('Move-in balance cleared. The tenant welcome SMS can now be sent.');
     } finally {
       setIsRecordingSettlementPayment(false);
     }
@@ -378,11 +381,11 @@ export default function UnitsAndTenants() {
         body: JSON.stringify({ settlementId: settlement.id, sendActivationSMS: true }),
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Unable to send the tenant activation SMS.');
-      window.alert(data.message || 'Tenant activation SMS queued.');
+      if (!response.ok) throw new Error(data.error || 'Unable to send the tenant welcome SMS.');
+      window.alert(data.message || 'Tenant welcome SMS queued.');
       await fetchSettlements();
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : 'Unable to send the tenant activation SMS.');
+      window.alert(error instanceof Error ? error.message : 'Unable to send the tenant welcome SMS.');
     } finally {
       setSendingActivationFor(null);
     }
@@ -592,7 +595,7 @@ export default function UnitsAndTenants() {
       <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
         <div className="p-5 border-b border-slate-200 bg-emerald-50">
           <h2 className="font-bold text-slate-900">Move-In Settlements</h2>
-          <p className="text-sm text-slate-600 mt-1">Deposits book the unit. Collect the remaining move-in balance before sending the tenant an activation code by SMS.</p>
+          <p className="text-sm text-slate-600 mt-1">Deposits book the unit. Collect the remaining move-in balance before sending the tenant a welcome SMS with phone-verification instructions.</p>
         </div>
         {settlements.length === 0 ? <p className="p-5 text-sm text-slate-500">No move-in settlements started.</p> : <div className="divide-y divide-slate-100">
           {currentSettlements.map((settlement) => <div key={settlement.id} className="p-5 flex flex-wrap items-center gap-5">
@@ -601,9 +604,9 @@ export default function UnitsAndTenants() {
             <div className="text-sm"><span className="text-slate-500">Paid</span><strong className="block text-emerald-700">{currency.format(Number(settlement.total_paid))}</strong></div>
             <div className="text-sm"><span className="text-slate-500">Balance</span><strong className="block text-red-600">{currency.format(Number(settlement.outstanding_balance))}</strong></div>
             <span className="px-2.5 py-1 rounded-full text-xs font-bold uppercase bg-slate-100 text-slate-600">{settlement.status}</span>
-            {Number(settlement.outstanding_balance) <= 0 && <button onClick={() => sendActivationSMS(settlement)} disabled={sendingActivationFor === settlement.id} className="ml-auto bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-lg px-3 py-1.5 text-sm font-bold transition-colors">{sendingActivationFor === settlement.id ? 'Sending...' : settlement.activation_sms_queued_at ? 'Resend Activation SMS' : 'Send Activation SMS'}</button>}
+            {Number(settlement.outstanding_balance) <= 0 && <button onClick={() => sendActivationSMS(settlement)} disabled={sendingActivationFor === settlement.id} className="ml-auto bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-lg px-3 py-1.5 text-sm font-bold transition-colors">{sendingActivationFor === settlement.id ? 'Sending...' : settlement.activation_sms_queued_at ? 'Resend Welcome SMS' : 'Send Welcome SMS'}</button>}
             {settlement.activation_sms_error && <p className="w-full text-sm text-red-700">Last SMS attempt failed: {settlement.activation_sms_error}</p>}
-            {settlement.activation_sms_queued_at && <p className="w-full text-sm text-emerald-700">Activation SMS queued on {new Date(settlement.activation_sms_queued_at).toLocaleString('en-KE')}.</p>}
+            {settlement.activation_sms_queued_at && <p className="w-full text-sm text-emerald-700">Welcome SMS queued on {new Date(settlement.activation_sms_queued_at).toLocaleString('en-KE')}.</p>}
             {settlement.status !== 'paid' && <div className="flex gap-2 ml-auto flex-wrap">
               <button onClick={() => initiateSettlementStk(settlement)} disabled={isInitiatingStk} className="bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg px-3 py-1.5 text-sm font-bold transition-colors">{isInitiatingStk ? 'Sending...' : 'STK Push'}</button>
               <input type="number" placeholder="Amount" value={paymentForm.amount} onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })} className="w-28 border rounded-lg px-2 py-1.5 text-sm" />
@@ -784,6 +787,7 @@ export default function UnitsAndTenants() {
               <label className="text-sm">Tenant Name<input required value={settlementForm.tenantName} onChange={(e) => setSettlementForm({ ...settlementForm, tenantName: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
               <label className="text-sm">Tenant Email<input required type="email" value={settlementForm.tenantEmail} onChange={(e) => setSettlementForm({ ...settlementForm, tenantEmail: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
               <label className="text-sm">Tenant Phone<input required type="tel" value={settlementForm.tenantPhone} onChange={(e) => setSettlementForm({ ...settlementForm, tenantPhone: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
+              <label className="text-sm">Tenant ID / Passport<input required value={settlementForm.nationalIdOrPassport} onChange={(e) => setSettlementForm({ ...settlementForm, nationalIdOrPassport: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
               <label className="text-sm">Expected Move-In Date<input required type="date" min={new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())} value={settlementForm.expectedMoveInDate} onChange={(e) => setSettlementForm({ ...settlementForm, expectedMoveInDate: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
               <label className="text-sm">Security Deposit<input type="number" value={settlementForm.deposit} onChange={(e) => setSettlementForm({ ...settlementForm, deposit: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
               <label className="text-sm">Monthly Rent (full rate; upfront rent prorated)<input type="number" value={settlementForm.rent} onChange={(e) => setSettlementForm({ ...settlementForm, rent: e.target.value })} className="mt-1 w-full border rounded-lg px-3 py-2" /></label>
@@ -797,7 +801,7 @@ export default function UnitsAndTenants() {
               {recurringUtilityCharges.map((charge) => <div key={charge.name} className="flex justify-between text-sm text-slate-600"><span>{charge.name}</span><span>{currency.format(charge.amount)}</span></div>)}
               <p className="text-xs text-slate-500">Metered utility usage is billed from the tenant&apos;s move-in baseline reading, not estimated in advance.</p>
             </div>
-            <button type="button" onClick={createSettlement} disabled={isCreatingSettlement || !settlementForm.tenantName.trim() || !settlementForm.tenantEmail.trim() || !settlementForm.tenantPhone.trim() || !settlementForm.expectedMoveInDate} className="mt-5 w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl disabled:opacity-60">
+            <button type="button" onClick={createSettlement} disabled={isCreatingSettlement || !settlementForm.tenantName.trim() || !settlementForm.tenantEmail.trim() || !settlementForm.tenantPhone.trim() || !settlementForm.nationalIdOrPassport.trim() || !settlementForm.expectedMoveInDate} className="mt-5 w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl disabled:opacity-60">
               {isCreatingSettlement ? 'Creating Settlement...' : 'Create Settlement'}
             </button>
           </div>

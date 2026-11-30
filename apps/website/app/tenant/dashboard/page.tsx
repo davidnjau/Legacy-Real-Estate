@@ -514,36 +514,40 @@ export default function TenantDashboardPage() {
     : '';
 
   return (
-    <div className="space-y-6">
+    <div className="tenant-dashboard space-y-6 sm:space-y-8">
       {/* ============================================================ */}
       {/*  1. Resident Welcome Header                                  */}
       {/* ============================================================ */}
-      <header className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-[#102820] via-[#123b2c] to-[#164a36] px-7 py-8 text-white shadow-xl shadow-emerald-950/15 sm:px-10 sm:py-10">
-        <div className="absolute -right-16 -top-16 h-56 w-56 rounded-full bg-white/[0.03]" />
-        <div className="absolute -bottom-20 -left-20 h-64 w-64 rounded-full bg-white/[0.02]" />
+      <header
+        data-portal-card
+        className="relative isolate overflow-hidden rounded-[1.75rem] bg-gradient-to-br from-[#102820] via-[#123b2c] to-[#1d563c] px-5 py-7 text-white shadow-[0_24px_70px_rgba(16,40,32,0.18)] sm:px-8 sm:py-9 lg:px-10"
+      >
+        <div aria-hidden="true" className="pointer-events-none absolute -right-20 -top-28 size-80 rounded-full border border-white/10" />
+        <div aria-hidden="true" className="pointer-events-none absolute -right-4 -top-12 size-52 rounded-full border border-white/10" />
+        <div aria-hidden="true" className="pointer-events-none absolute -bottom-28 left-[35%] size-64 rounded-full bg-[#d7f06a]/[0.06] blur-3xl" />
 
-        <div className="relative flex flex-wrap items-end justify-between gap-6">
-          <div>
-            <div className="flex items-center gap-2">
-              <Home size={16} className="text-emerald-300" />
-              <p className="text-xs font-bold uppercase tracking-[0.2em] text-emerald-300">
-                Resident Hub
+        <div className="relative flex flex-wrap items-start justify-between gap-6">
+          <div className="min-w-0 flex-1">
+            <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.08] px-3 py-1.5 backdrop-blur">
+              <Home size={14} className="text-[#d7f06a]" aria-hidden="true" />
+              <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-100 sm:text-xs">
+                Resident workspace
               </p>
             </div>
-            <h1 className="mt-3 text-3xl font-bold tracking-tight sm:text-4xl">
+            <h1 className="mt-5 max-w-3xl text-[clamp(1.75rem,4vw,2.75rem)] font-semibold leading-tight tracking-[-0.035em]">
               Welcome home, {data.tenant.name}
             </h1>
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-emerald-100/80">
-              <span className="flex items-center gap-1.5">
-                <span className="font-mono font-semibold text-white">
-                  {data.tenant.unit_code}
+            <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-emerald-50/80">
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <span className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 font-mono font-semibold text-white">
+                  {data.tenant.unit_code || 'Unit not linked'}
                 </span>
-                <span>at {data.tenant.property_name}</span>
+                <span className="truncate">{data.tenant.property_name || 'Your property'}</span>
               </span>
               {data.tenant.move_in_date && (
-                <span className="flex items-center gap-1.5">
-                  <CalendarDays size={14} className="text-emerald-400" />
-                  Move-in: {formatDate(data.tenant.move_in_date)}
+                <span className="inline-flex items-center gap-1.5">
+                  <CalendarDays size={14} className="text-[#d7f06a]" aria-hidden="true" />
+                  Move-in {formatDate(data.tenant.move_in_date)}
                 </span>
               )}
             </div>
@@ -553,28 +557,66 @@ export default function TenantDashboardPage() {
             type="button"
             onClick={() => void loadDashboard()}
             disabled={loading}
-            className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-sm font-semibold text-white backdrop-blur-sm transition hover:bg-white/15 disabled:opacity-50"
+            className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-sm font-semibold text-white backdrop-blur-sm transition hover:border-white/35 hover:bg-white/15 disabled:opacity-50"
           >
-            <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
+            <RefreshCw size={16} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
             Refresh
           </button>
         </div>
       </header>
 
+      <section aria-label="Account overview" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <article data-portal-card className="rounded-2xl border border-[#e4e9e3] bg-white p-5 shadow-[0_8px_24px_rgba(24,44,32,0.04)]">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#748178]">Current balance</p>
+            <span className="grid size-9 place-items-center rounded-xl bg-[#edf4e8] text-[#416b42]"><Receipt size={17} aria-hidden="true" /></span>
+          </div>
+          <p className={`mt-4 text-2xl font-bold tracking-tight ${indicator.color}`}>{currency.format(balance)}</p>
+          <p className="mt-1 text-xs text-[#839087]">Before available rent credit</p>
+        </article>
+        <article data-portal-card className="rounded-2xl border border-[#e4e9e3] bg-white p-5 shadow-[0_8px_24px_rgba(24,44,32,0.04)]">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#748178]">Available credit</p>
+            <span className="grid size-9 place-items-center rounded-xl bg-[#edf4e8] text-[#416b42]"><CheckCircle2 size={17} aria-hidden="true" /></span>
+          </div>
+          <p className="mt-4 text-2xl font-bold tracking-tight text-[#234630]">{currency.format(creditBalance)}</p>
+          <p className="mt-1 text-xs text-[#839087]">Applied automatically at payment</p>
+        </article>
+        <article data-portal-card className="rounded-2xl border border-[#e4e9e3] bg-white p-5 shadow-[0_8px_24px_rgba(24,44,32,0.04)]">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#748178]">Balance after credit</p>
+            <span className="grid size-9 place-items-center rounded-xl bg-[#edf4e8] text-[#416b42]"><Smartphone size={17} aria-hidden="true" /></span>
+          </div>
+          <p className="mt-4 text-2xl font-bold tracking-tight text-[#234630]">{currency.format(netBalance)}</p>
+          <p className="mt-1 text-xs text-[#839087]">{indicator.label} account balance</p>
+        </article>
+        <article data-portal-card className="rounded-2xl border border-[#e4e9e3] bg-white p-5 shadow-[0_8px_24px_rgba(24,44,32,0.04)]">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#748178]">Next due date</p>
+            <span className="grid size-9 place-items-center rounded-xl bg-[#edf4e8] text-[#416b42]"><CalendarDays size={17} aria-hidden="true" /></span>
+          </div>
+          <p className="mt-4 text-xl font-bold tracking-tight text-[#234630]">{formatDate(data.summary.next_due_date)}</p>
+          <p className="mt-1 text-xs text-[#839087]">For {data.tenant.unit_code || 'your tenancy'}</p>
+        </article>
+      </section>
+
       <section
         aria-labelledby="whatsapp-link-heading"
-        className="flex flex-col gap-4 rounded-2xl border border-emerald-200 bg-emerald-50 p-5 sm:flex-row sm:items-center sm:justify-between"
+        data-portal-card
+        className="flex flex-col gap-4 rounded-2xl border border-[#dce8d7] bg-gradient-to-r from-[#f1f6ed] to-white p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6"
       >
         <div className="flex items-start gap-3">
-          <MessageCircle size={20} className="mt-0.5 shrink-0 text-emerald-700" aria-hidden="true" />
+          <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#e1edd9] text-[#315b3b]">
+            <MessageCircle size={20} aria-hidden="true" />
+          </span>
           <div>
-            <h2 id="whatsapp-link-heading" className="font-bold text-emerald-950">
-              Connect to Legacy Real Estate on WhatsApp
+            <h2 id="whatsapp-link-heading" className="font-bold text-[#18372b]">
+              Your resident support, also on WhatsApp
             </h2>
-            <p className="mt-1 max-w-2xl text-sm text-emerald-900">
-              Send us a message to link your WhatsApp number to your account. If prompted, reply with your national ID or company registration number. Then choose Tenant and select the service you need.
+            <p className="mt-1 max-w-2xl text-sm leading-6 text-[#526458]">
+              Start a chat with Legacy Agency, send the phone number registered to your tenancy, then enter the verification code sent to that number to access resident services.
             </p>
-            <p className="mt-2 text-xs font-medium text-emerald-800">
+            <p className="mt-2 text-xs font-semibold text-[#315b3b]">
               WhatsApp: +254 183 666 549
             </p>
           </div>
@@ -583,10 +625,10 @@ export default function TenantDashboardPage() {
           href="https://wa.me/254183666549?text=Hello"
           target="_blank"
           rel="noreferrer"
-          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-emerald-800 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-emerald-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:ring-offset-2"
+          className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-[#123b2c] px-4 py-2.5 text-sm font-bold text-white transition hover:bg-[#0e3024] focus:outline-none focus:ring-2 focus:ring-[#83a95d] focus:ring-offset-2"
         >
           <MessageCircle size={16} aria-hidden="true" />
-          Chat on WhatsApp
+          Open WhatsApp
         </a>
       </section>
 
@@ -595,7 +637,7 @@ export default function TenantDashboardPage() {
       {/* ============================================================ */}
       {/*  Pay Rent & Account Overview (Unified M-Pesa Payment Section) */}
       {/* ============================================================ */}
-      <section id="pay-rent" aria-label="Pay Rent" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+      <section id="pay-rent" aria-label="Pay Rent" data-portal-card className="overflow-hidden rounded-2xl border border-[#e4e9e3] bg-white shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-6 p-6 sm:p-7 border-b border-slate-100 bg-gradient-to-r from-emerald-50/60 via-slate-50/30 to-white">
           <div>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">

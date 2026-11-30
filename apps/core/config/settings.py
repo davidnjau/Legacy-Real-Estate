@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from celery.schedules import crontab
 from django.core.exceptions import ImproperlyConfigured
@@ -249,9 +250,11 @@ LANGUAGE_CODE = "en"
 TIME_ZONE = "Africa/Nairobi"
 USE_I18N = True
 USE_TZ = True
-CELERY_BROKER_URL = os.environ.get(
-    "CELERY_BROKER_URL",
-    "amqp://guest:guest@rabbitmq:5672//",
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL") or (
+    "amqp://"
+    f"{quote(os.environ.get('RABBITMQ_DEFAULT_USER', 'guest'), safe='')}:"
+    f"{quote(os.environ.get('RABBITMQ_DEFAULT_PASS', 'guest'), safe='')}"
+    "@rabbitmq:5672//"
 )
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = True

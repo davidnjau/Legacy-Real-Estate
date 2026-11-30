@@ -397,7 +397,7 @@ export default function TenantOnboarding() {
             ? 'Existing agency account linked to the tenancy. The tenancy notification SMS was queued.'
             : 'Existing agency account linked, but the tenancy notification SMS needs to be retried.'
           : result.activation_sms_queued
-          ? 'Payment confirmation and tenant onboarding are complete. The activation code was sent by SMS.'
+          ? 'Payment confirmation and tenant onboarding are complete. The tenant welcome SMS was sent.'
           : 'Tenant onboarding is complete, but one or more activation messages need to be retried.',
       );
       setReloadKey((value) => value + 1);
@@ -795,7 +795,7 @@ export default function TenantOnboarding() {
             || !paymentDate || !paymentAmount
           ))}
             className="w-full rounded-xl bg-emerald-800 px-4 py-3 font-bold text-white disabled:opacity-50">
-            {saving ? 'Saving onboarding…' : createdTenancy ? 'Retry activation messages' : 'Confirm payment and onboard tenant'}
+            {saving ? 'Saving onboarding…' : createdTenancy ? 'Retry welcome messages' : 'Confirm payment and onboard tenant'}
           </button>
           {!visibleProperties.length && !loading && (
             <p className="text-sm text-amber-800">There are no properties in your assigned branches.</p>
@@ -807,23 +807,23 @@ export default function TenantOnboarding() {
 
         <aside className="space-y-5">
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <h2 className="font-bold">Activation delivery</h2>
+            <h2 className="font-bold">Tenant account access</h2>
             <p className="mt-2 text-sm text-slate-600">
               {existingAccountLinked
-                ? 'The existing account is linked to the tenancy, so no activation code is required. Notification delivery is shown below.'
-                : 'After the full move-in balance is paid, the tenant receives a passwordless activation code by SMS.'}
+                ? 'The existing account is linked to the tenancy. Notification delivery is shown below.'
+                : 'After the full move-in balance is paid, the tenant receives a welcome SMS with instructions for portal sign-in and optional WhatsApp linking.'}
             </p>
             {createdTenancy && (
               <div className="mt-4 space-y-2 text-sm">
                 {existingAccountLinked ? (
                   <p className={tenantLinkSmsQueued ? 'text-emerald-800' : 'text-red-700'}>
                     Tenant notification SMS: {tenantLinkSmsQueued
-                      ? 'queued for delivery; no activation code is included'
+                      ? 'queued for delivery'
                       : `not queued${tenantLinkSmsError ? ` — ${tenantLinkSmsError}` : ''}`}
                   </p>
                 ) : (
                   <p className={activationSmsQueued ? 'text-emerald-800' : 'text-red-700'}>
-                    SMS: {activationSmsQueued ? 'queued for delivery' : `not queued${activationSmsError ? ` — ${activationSmsError}` : ''}`}
+                    Welcome SMS: {activationSmsQueued ? 'queued for delivery' : `not queued${activationSmsError ? ` — ${activationSmsError}` : ''}`}
                   </p>
                 )}
                 <p className={moveInCaretakerSmsQueued ? 'text-emerald-800' : 'text-red-700'}>

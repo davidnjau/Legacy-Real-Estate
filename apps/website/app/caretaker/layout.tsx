@@ -14,7 +14,7 @@ export default async function CaretakerLayout({ children }: { children: React.Re
       <PrototypeHeader activeRole="caretaker" user={user} />
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
         <CaretakerSidebar />
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        <main className="caretaker-portal min-h-0 min-w-0 flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-7xl px-4 py-4 sm:px-6 sm:py-6 lg:p-8">
             {children}
           </div>

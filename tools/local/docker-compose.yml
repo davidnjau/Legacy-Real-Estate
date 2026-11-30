@@ -64,7 +64,8 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:-legacy_worker}:${RABBITMQ_DEFAULT_PASS:-local-legacy-worker-only}@rabbitmq:5672//
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-legacy_worker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-local-legacy-worker-only}
       OBJECT_STORAGE_ENDPOINT_URL: http://minio:9000
       OBJECT_STORAGE_ACCESS_KEY: localminio
       OBJECT_STORAGE_SECRET_KEY: local-only-change-before-sharing
@@ -127,13 +128,19 @@ services:
       POSTGRES_PASSWORD: legacy_local_only
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:-legacy_worker}:${RABBITMQ_DEFAULT_PASS:-local-legacy-worker-only}@rabbitmq:5672//
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-legacy_worker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-local-legacy-worker-only}
     command: celery -A config worker --loglevel=INFO
     depends_on:
       core:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A config inspect ping --timeout=5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   celery-beat:
     build:
@@ -147,13 +154,25 @@ services:
       POSTGRES_PASSWORD: legacy_local_only
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:-legacy_worker}:${RABBITMQ_DEFAULT_PASS:-local-legacy-worker-only}@rabbitmq:5672//
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-legacy_worker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-local-legacy-worker-only}
     command: celery -A config beat --loglevel=INFO
     depends_on:
       core:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from pathlib import Path; cmd=Path('/proc/1/cmdline').read_bytes(); assert b'celery' in cmd and b'beat' in cmd",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   sms-worker:
     build:
@@ -176,6 +195,17 @@ services:
     depends_on:
       core:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); import django; django.setup(); from django.db import connection; from users.sms import sms_backend_is_configured; connection.ensure_connection(); assert sms_backend_is_configured()",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   website:
     image: node:20-alpine

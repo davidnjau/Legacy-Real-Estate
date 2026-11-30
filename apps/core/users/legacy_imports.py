@@ -3,7 +3,7 @@ import logging
 import re
 import secrets
 from zipfile import BadZipFile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO, StringIO
 
@@ -32,7 +32,6 @@ from users.models import (
     Property,
     PropertyUnitType,
     Tenant,
-    TenantActivationChallenge,
     Tenancy,
     Unit,
     UnitCharge,
@@ -373,13 +372,13 @@ def _prepare_tenant_activation(
     if activation_key in activation_keys:
         return
     if not settings.PUBLIC_SITE_URL:
-        _problem(sheet, row, "PUBLIC_SITE_URL must be configured before sending tenant activation SMS.")
+        _problem(sheet, row, "PUBLIC_SITE_URL must be configured before sending tenant welcome SMS.")
     from users.views import _normalize_ke_phone
 
     try:
         activation_phone = _normalize_ke_phone(tenant.phone)
     except ValueError as exc:
-        _problem(sheet, row, f"Occupied tenants need a valid phone number for SMS activation: {exc}")
+        _problem(sheet, row, f"Occupied tenants need a valid phone number for the welcome SMS: {exc}")
     if tenant.phone != activation_phone:
         tenant.phone = activation_phone
         tenant.save(update_fields=["phone", "updated_at"])
@@ -398,6 +397,9 @@ def _prepare_tenant_activation(
         if not has_tenant_role:
             _problem(sheet, row, "The tenant is linked to a non-tenant portal account; resolve the account conflict first.")
         if user.is_active:
+            if tenant.is_provisional:
+                tenant.is_provisional = False
+                tenant.save(update_fields=["is_provisional", "updated_at"])
             return
         if tenant.email and user.email and user.email.casefold() != tenant.email.casefold():
             _problem(
@@ -417,7 +419,7 @@ def _prepare_tenant_activation(
                 row,
                 "The tenant contact details already belong to another account. Resolve the account conflict before importing.",
             )
-        user = user_model(username=username, email=tenant.email.strip().lower(), is_active=False)
+        user = user_model(username=username, email=tenant.email.strip().lower(), is_active=True)
         user.set_unusable_password()
         user.full_clean()
         user.save()
@@ -459,51 +461,24 @@ def _prepare_tenant_activation(
         profile.branches.add(tenant.branch)
 
     user.groups.add(tenant_role)
+    if not user.is_active:
+        user.is_active = True
+        user.save(update_fields=["is_active"])
     membership, _ = AgencyMembership.objects.get_or_create(
         profile=profile,
         agency=tenant.branch.agency,
     )
     membership.branches.add(tenant.branch)
     membership.roles.add(tenant_role)
-
-    from users.views import _activation_hash, _new_tenant_activation_code
-
-    token = secrets.token_urlsafe(32)
-    activation_code = _new_tenant_activation_code()
-    now = timezone.now()
-    existing_challenge = TenantActivationChallenge.objects.filter(
-        tenant=tenant,
-        unit=tenancy.unit,
-        phone_verification_required=True,
-        used_at__isnull=True,
-        expires_at__gt=now,
-    ).order_by("-created_at").first()
-    if existing_challenge:
-        activation_keys.add(activation_key)
-        return
-    TenantActivationChallenge.objects.filter(
-        tenant=tenant,
-        used_at__isnull=True,
-    ).update(used_at=now)
-    challenge = TenantActivationChallenge.objects.create(
-        tenant=tenant,
-        unit=tenancy.unit,
-        token_hash=_activation_hash(token),
-        code_hash=_activation_hash(activation_code),
-        phone_verification_required=True,
-        expires_at=now + timedelta(hours=72),
-    )
+    tenant.portal_user = user
+    tenant.is_provisional = False
+    tenant.save(update_fields=["portal_user", "is_provisional", "updated_at"])
     activation_emails.append(
         {
-            "challenge_id": challenge.pk,
             "full_name": tenant.name,
-            "email": tenant.email,
             "phone": activation_phone,
             "unit_code": tenancy.unit.code,
             "property_name": tenancy.unit.property.name,
-            "activation_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate",
-            "activation_code": activation_code,
-            "expires_at": challenge.expires_at,
         }
     )
     activation_keys.add(activation_key)
@@ -1355,13 +1330,11 @@ def _deliver_activation_emails(report, activation_emails):
         try:
             queue_template_sms(
                 invitation["phone"],
-                "tenant_activation",
+                "tenant_welcome",
                 {
                     "tenant_name": invitation["full_name"],
-                    "activation_url": invitation["activation_url"],
-                    "code": invitation["activation_code"],
+                    "login_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/login?mode=phone-otp",
                 },
-                expires_at=invitation["expires_at"],
             )
         except (
             DatabaseError,
@@ -1371,20 +1344,14 @@ def _deliver_activation_emails(report, activation_emails):
             ValueError,
         ) as error:
             logger.warning(
-                "Legacy tenant activation SMS could not be queued (%s).",
+                "Legacy tenant welcome SMS could not be queued (%s).",
                 type(error).__name__,
-            )
-            TenantActivationChallenge.objects.filter(
-                pk=invitation["challenge_id"]
-            ).update(
-                expires_at=timezone.now(),
-                email_delivery_error=type(error).__name__,
             )
             report["activation"]["failed"].append(
                 {
                     "unit_code": invitation["unit_code"],
                     "phone": invitation["phone"],
-                    "message": "Activation SMS could not be queued.",
+                    "message": "Welcome SMS could not be queued.",
                 }
             )
         else:
@@ -1577,15 +1544,14 @@ def import_legacy_data(branch, user, files, *, commit, property_obj=None):
                     tenancy.full_clean()
                     tenancy.save()
                     tenancies[key] = tenancy
-                    if property_obj is not None:
-                        _prepare_tenant_activation(
-                            tenant,
-                            tenancy,
-                            activation_emails,
-                            activation_keys,
-                            sheet,
-                            row,
-                        )
+                    _prepare_tenant_activation(
+                        tenant,
+                        tenancy,
+                        activation_emails,
+                        activation_keys,
+                        sheet,
+                        row,
+                    )
                 if row.get("rent") not in (None, ""):
                     rent = _decimal(row["rent"], sheet, row, "rent")
                     if rent > 0:

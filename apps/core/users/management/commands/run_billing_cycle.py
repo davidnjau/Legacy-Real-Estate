@@ -12,7 +12,14 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         result = run_monthly_billing_cycle.run()
         if not options["quiet"] or any(
-            result[key] for key in ("caretakers_notified", "drafts_created", "drafts_published")
+            result[key]
+            for key in (
+                "caretakers_notified",
+                "drafts_created",
+                "drafts_published",
+                "tenant_publication_notices",
+                "staff_publication_notices",
+            )
         ):
             self.stdout.write(
                 self.style.SUCCESS(
@@ -20,6 +27,8 @@ class Command(BaseCommand):
                     f"{result['caretakers_notified']} caretakers notified, "
                     f"{result['drafts_created']} drafts created, "
                     f"{result['drafts_published']} invoices published, "
+                    f"{result['tenant_publication_notices']} tenant notices queued, "
+                    f"{result['staff_publication_notices']} staff notices queued, "
                     f"{len(result['held'])} held for required data."
                 )
             )

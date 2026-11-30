@@ -155,7 +155,7 @@ export default function LegacyImportManager() {
           <li>Use only the Units and Tenancies sheets. Property details and unit-type definitions are selected from the saved property.</li>
           <li>Existing unit and tenancy records are reported and skipped, never overwritten.</li>
           <li>Opening arrears are recorded as a migration balance; historical payments are not imported. Payments made through the platform are recorded by its payment flow.</li>
-          <li>Occupied imported tenants need a phone number. A passwordless tenant account is provisioned and receives a unique activation code by SMS after a successful commit.</li>
+          <li>Occupied imported tenants need a phone number. A passwordless tenant account is provisioned and receives a welcome SMS with portal and WhatsApp phone-verification instructions after a successful commit.</li>
           <li>Imported tenancies are active, including units marked Notice Given. Include their tenant on the Tenancies sheet; expected_move_out_date is optional and only applies to Notice Given units.</li>
           <li>Preview does not create accounts, challenges, or send messages.</li>
         </ul>
@@ -274,11 +274,11 @@ export default function LegacyImportManager() {
           )}
           {report.activation && report.activation.prepared > 0 && (
             <div className={`mt-4 rounded-lg border p-4 text-sm ${report.activation.failed.length ? 'border-amber-200 bg-amber-50 text-amber-950' : 'border-emerald-200 bg-emerald-50 text-emerald-950'}`}>
-              <h3 className="font-bold">Tenant account activation</h3>
+              <h3 className="font-bold">Tenant account access</h3>
               <p className="mt-1">
                 {report.mode === 'preview'
-                  ? `${report.activation.prepared} occupied tenant account${report.activation.prepared === 1 ? '' : 's'} will be provisioned and sent an activation code by SMS after commit.`
-                  : `${report.activation.sms_queued ?? 0} of ${report.activation.prepared} activation SMS message${report.activation.sms_queued === 1 ? '' : 's'} queued.`}
+                  ? `${report.activation.prepared} occupied tenant account${report.activation.prepared === 1 ? '' : 's'} will be provisioned and sent a welcome SMS after commit.`
+                  : `${report.activation.sms_queued ?? 0} of ${report.activation.prepared} tenant welcome SMS message${report.activation.sms_queued === 1 ? '' : 's'} queued.`}
               </p>
               {report.activation.failed.length > 0 && (
                 <ul className="mt-2 list-inside list-disc">

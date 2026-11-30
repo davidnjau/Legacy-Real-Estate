@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState, type FormEvent } from 'react';
-import { Building2 } from 'lucide-react';
+import { AuthPageFrame } from '../../components/auth/AuthPageFrame';
 import ActivationPasswordFields, { isActivationPasswordStrong } from '../../components/auth/ActivationPasswordFields';
 
 export default function ActivateDirectorPage() {
@@ -58,14 +58,9 @@ export default function ActivateDirectorPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-[#f4f7f5] px-4 py-10 text-slate-900">
+    <AuthPageFrame>
+    <main className="flex min-h-screen items-center justify-center bg-transparent px-4 pb-10 pt-24 text-slate-900">
       <section className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-7 shadow-sm sm:p-9">
-        <Link href="/" className="mb-6 inline-flex items-center gap-3">
-          <span className="grid h-10 w-10 place-items-center rounded-xl bg-emerald-700 text-white">
-            <Building2 size={20} />
-          </span>
-          <span className="font-bold">Legacy Real Estate</span>
-        </Link>
         <h1 className="text-2xl font-bold">Activate your Director account</h1>
         <p className="mt-2 text-sm text-slate-600">
           Enter the one-time code sent to your verified email and create a password.
@@ -116,5 +111,6 @@ export default function ActivateDirectorPage() {
         )}
       </section>
     </main>
+    </AuthPageFrame>
   );
 }

@@ -1,17 +1,18 @@
 'use client';
 
 import { useEffect } from 'react';
+import { AuthPageFrame } from '../../components/auth/AuthPageFrame';
 
 export default function ActivateLandlordPage() {
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    params.set('accountType', 'landlord');
-    window.location.replace(`/activate?${params.toString()}`);
+    window.location.replace('/login?mode=phone-otp');
   }, []);
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-sm text-slate-600">
-      Opening the shared account activation page…
+    <AuthPageFrame>
+    <main className="flex min-h-screen items-center justify-center bg-transparent px-4 pt-20 text-sm text-slate-600">
+      Opening secure phone activation…
     </main>
+    </AuthPageFrame>
   );
 }

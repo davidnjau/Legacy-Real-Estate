@@ -140,11 +140,41 @@ jobs:
             echo "Set SOFTLINK_EMAIL_API_KEY in the staging VPS environment before deploying." >&2
             exit 1
           fi
+          if ! grep -q '^AUTH_SMS_BACKEND=users.sms.SoftlinkSMSBackend$' /srv/legacy-real-estate/.env; then
+            echo "Set AUTH_SMS_BACKEND=users.sms.SoftlinkSMSBackend in the staging VPS environment." >&2
+            exit 1
+          fi
+          if ! grep -q '^SOFTLINK_SMS_API_KEY=.' /srv/legacy-real-estate/.env; then
+            echo "Set SOFTLINK_SMS_API_KEY in the staging VPS environment before deploying." >&2
+            exit 1
+          fi
           cd /srv/legacy-real-estate/release
           docker compose --env-file /srv/legacy-real-estate/.env \
             -f tools/staging/docker-compose.yml config >/dev/null
           docker compose --env-file /srv/legacy-real-estate/.env \
             -f tools/staging/docker-compose.yml up -d --build --remove-orphans
+          for service in rabbitmq core sms-worker celery-worker celery-beat; do
+            container_id=$(docker compose --env-file /srv/legacy-real-estate/.env \
+              -f tools/staging/docker-compose.yml ps -q "$service")
+            if [ -z "$container_id" ]; then
+              echo "Required service $service did not start." >&2
+              exit 1
+            fi
+            status=""
+            for attempt in $(seq 1 30); do
+              status=$(docker inspect --format \
+                '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+                "$container_id")
+              if [ "$status" = "healthy" ]; then
+                break
+              fi
+              sleep 5
+            done
+            if [ "$status" != "healthy" ]; then
+              echo "Required service $service is not healthy (status: $status)." >&2
+              exit 1
+            fi
+          done
           docker compose --env-file /srv/legacy-real-estate/.env \
             -f tools/staging/docker-compose.yml restart caddy
           curl --fail --silent --show-error --request GET \

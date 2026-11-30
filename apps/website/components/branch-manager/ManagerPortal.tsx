@@ -22,6 +22,8 @@ import ManagerApprovalDesk from './ManagerApprovalDesk';
 import SignOutButton from '../auth/SignOutButton';
 import { PortalPagination, PortalSectionBanner, usePortalPagination } from '../property-officer/PortalUI';
 import { ResponsivePortalSidebar } from '../ui/ResponsivePortalSidebar';
+import { AgencyBrand } from '../brand/AgencyBrand';
+import { PortalNavigationToggle } from '../ui/PortalNavigation';
 
 type Section = 'dashboard' | 'approvals' | 'operations' | 'reports';
 type Branch = { id: number; name: string; town: string };
@@ -312,15 +314,9 @@ function ManagerPortalShell({
     <div className="flex h-dvh flex-col overflow-hidden bg-[#f5f6f4] text-[#172820]">
       <header className="z-30 flex min-h-[76px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[#e6e9e5] bg-white/95 px-4 py-3 shadow-[0_3px_16px_rgba(20,40,31,0.04)] backdrop-blur sm:px-6 lg:px-8">
         <div className="flex min-w-0 items-center gap-4">
-          <Link href="/branch-manager/dashboard" className="flex shrink-0 items-center gap-3">
-            <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[#163a2e] text-[#c5f06e] shadow-[0_5px_14px_rgba(22,58,46,0.18)]">
-              <Building2 size={21} strokeWidth={1.8} />
-            </span>
-            <span>
-              <span className="block text-[10px] font-bold uppercase tracking-[0.2em] text-[#698074]">Legacy Real Estate</span>
-              <span className="block truncate text-sm font-bold text-[#18372b]">{managerName || 'Branch Manager'}</span>
-            </span>
-          </Link>
+          <PortalNavigationToggle label="branch manager navigation" />
+          <AgencyBrand href="/branch-manager/dashboard" size="small" compact />
+          <span className="hidden max-w-36 truncate text-xs font-semibold text-[#607268] xl:block">{managerName || 'Branch Manager'}</span>
           <span className="hidden h-8 w-px bg-slate-200 lg:block" />
           <span className="hidden items-center gap-2 rounded-full bg-[#f3f6f2] px-3 py-1.5 text-xs font-semibold text-[#466253] lg:inline-flex">
             <Activity size={14} className="text-[#668d56]" /> Branch oversight

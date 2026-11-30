@@ -1,9 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import { Building2, LayoutGrid, LogOut } from 'lucide-react';
+import { LayoutGrid, LogOut } from 'lucide-react';
 import type { DjangoUser } from '../../lib/django-auth';
 import { getDjangoWorkspaceOptions } from '../../lib/django-routing';
+import { AgencyBrand } from '../brand/AgencyBrand';
+import { PortalNavigationToggle } from '../ui/PortalNavigation';
 
 interface PrototypeHeaderProps {
   activeRole: string;
@@ -38,20 +40,13 @@ export function PrototypeHeader({ activeRole, user }: PrototypeHeaderProps) {
   return (
     <header className="sticky top-0 z-40 flex min-h-[72px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[#e6e9e5] bg-white/95 px-4 py-3 text-[#172820] shadow-[0_3px_16px_rgba(20,40,31,0.04)] backdrop-blur sm:px-6 lg:px-8">
       <div className="flex min-w-0 items-center gap-3 sm:gap-4">
-        <Link
+        <PortalNavigationToggle label="workspace navigation" />
+        <AgencyBrand
           href={roleHomePaths[activeRole] || '/login'}
-          aria-label="Legacy Real Estate home"
-          className="flex shrink-0 items-center gap-3"
-          title="Go to workspace home"
-        >
-          <span className="grid h-10 w-10 place-items-center rounded-2xl bg-[#163a2e] text-[#c5f06e] shadow-[0_5px_14px_rgba(22,58,46,0.18)]">
-            <Building2 size={20} strokeWidth={1.8} />
-          </span>
-          <span className="hidden sm:block">
-            <span className="block text-[10px] font-bold uppercase tracking-[0.18em] text-[#829087]">Legacy Real Estate</span>
-            <span className="block max-w-[28vw] truncate text-sm font-bold text-[#18372b]">{user?.name || 'Portal workspace'}</span>
-          </span>
-        </Link>
+          size="small"
+          compact
+          className="shrink-0"
+        />
         <span className="hidden h-8 w-px bg-slate-200 sm:block" />
         <span className="inline-flex items-center gap-2 rounded-full bg-[#f3f6f2] px-3 py-1.5 text-[11px] font-semibold text-[#466253] sm:text-xs">
           <span className="h-1.5 w-1.5 rounded-full bg-[#83a95d]" aria-hidden="true" />

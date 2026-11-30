@@ -207,7 +207,7 @@ export default function LandlordOnboardingPage() {
       setPropertyId('');
       const deliveryUpdates = [
         payload.activation_sms_queued
-          ? `Activation code SMS queued for ${phone.trim()}.`
+          ? `Welcome SMS queued for ${phone.trim()}.`
           : '',
       ].filter(Boolean);
       setNotice(
@@ -239,10 +239,10 @@ export default function LandlordOnboardingPage() {
         body: JSON.stringify(landlord.account_status === 'not_invited' ? { landlord_id: landlord.id } : {}),
       });
       const payload = await response.json();
-      if (!response.ok) throw new Error(responseError(payload, 'Unable to send the activation SMS.'));
+      if (!response.ok) throw new Error(responseError(payload, 'Unable to send the welcome SMS.'));
       const deliveryUpdates = [
         payload.activation_sms_queued
-          ? `Activation code SMS queued for ${landlord.phone}.`
+          ? `Welcome SMS queued for ${landlord.phone}.`
           : '',
       ].filter(Boolean);
       setNotice(deliveryUpdates.join(' '));
@@ -251,7 +251,7 @@ export default function LandlordOnboardingPage() {
       }
       await loadAccounts();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to send the activation SMS.');
+      setError(cause instanceof Error ? cause.message : 'Unable to send the welcome SMS.');
     } finally {
       setBusyLandlordId(null);
     }
@@ -378,7 +378,7 @@ export default function LandlordOnboardingPage() {
             <span className="grid h-10 w-10 place-items-center rounded-xl bg-emerald-50 text-emerald-800"><UserPlus size={19} /></span>
             <div>
               <h2 className="font-bold">Create landlord account</h2>
-              <p className="text-xs text-slate-500">The landlord receives a one-time activation code by SMS and can enter it on the shared activation page or through WhatsApp.</p>
+              <p className="text-xs text-slate-500">The landlord receives a welcome SMS with a link to sign in through the portal using a phone verification code. Landlords do not use WhatsApp.</p>
             </div>
           </div>
           <ExistingAccountPicker

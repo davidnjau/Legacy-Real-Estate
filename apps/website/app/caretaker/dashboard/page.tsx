@@ -151,13 +151,13 @@ function StatCard({
     slate:   'bg-slate-100  text-slate-600',
   };
   return (
-    <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+    <article data-portal-card className="rounded-2xl border border-[#e4e9e2] bg-white p-5 shadow-[0_8px_24px_rgba(27,52,36,0.045)]">
       <div className="flex items-start justify-between gap-2">
         <div>
           <p className="text-xs font-medium text-slate-500">{label}</p>
           <p className="mt-1.5 text-2xl font-bold text-slate-900">{value}</p>
         </div>
-        <span className={`rounded-lg p-2 ${tones[tone]}`}>
+        <span className={`rounded-xl p-2.5 ring-1 ring-black/5 ${tones[tone]}`}>
           <Icon size={18} aria-hidden="true" />
         </span>
       </div>
@@ -422,7 +422,7 @@ export default function CaretakerDashboard() {
         </div>
       )}
       {/* ── Hero header ── */}
-      <section className="relative overflow-hidden rounded-[1.75rem] bg-[#123b2c] px-7 py-8 text-white shadow-xl shadow-emerald-950/10 sm:px-9">
+      <section className="caretaker-hero relative overflow-hidden rounded-[1.75rem] px-7 py-8 text-white shadow-xl shadow-emerald-950/10 sm:px-9">
         <div className="absolute -right-12 -top-24 h-72 w-72 rounded-full border border-white/10" />
         <div className="absolute -right-2 -top-14 h-52 w-52 rounded-full border border-white/10" />
         <div className="relative flex flex-wrap items-end justify-between gap-4">

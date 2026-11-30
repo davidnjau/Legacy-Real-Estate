@@ -27,7 +27,7 @@ class SMSBackend(Protocol):
 
 SMS_TEMPLATES = {
     "login_verification_code": (
-        "Your Legacy Real Estate sign-in code is {code}. It expires in five minutes. "
+        "Your Legacy Agency sign-in code is {code}. It expires in five minutes. "
         "Do not share this code with anyone."
     ),
     "whatsapp_verification_code": (
@@ -44,9 +44,16 @@ SMS_TEMPLATES = {
         "WhatsApp number and reply with this code. It expires in 48 hours. "
         "Do not share this code with anyone."
     ),
+    "tenant_welcome": (
+        "Hi {tenant_name}, your Legacy Agency account is ready. Sign in at "
+        "{login_url} with your registered phone; we will text you a one-time code. "
+        "To link WhatsApp, chat with +254183666549, send your registered phone, then "
+        "enter the code sent to that number. Never share your code."
+    ),
     "tenant_account_linked": (
         "Hi {tenant_name}, your existing Legacy Real Estate account is linked to your "
-        "tenancy at {property_name}, unit {unit_code}. No activation code is needed."
+        "tenancy at {property_name}, unit {unit_code}. Sign in to the portal with your "
+        "registered phone and one-time code."
     ),
     "staff_role_added": (
         "Hi {staff_name}, the {role_names} role has been added to your Legacy Real Estate "
@@ -57,6 +64,11 @@ SMS_TEMPLATES = {
         "Visit {activation_url} and choose Landlord, or send your ID/passport number to our "
         "WhatsApp number and reply with this code. The code expires in 48 hours. "
         "Do not share this code with anyone."
+    ),
+    "landlord_welcome": (
+        "Hi {landlord_name}, your Legacy Agency account is ready. Sign in at "
+        "{login_url} using your registered phone number. We will text you a one-time "
+        "code. Never share your code."
     ),
     "invoice_reminder": (
         "Your rent account has an outstanding balance of KES {amount}. "
@@ -69,6 +81,15 @@ SMS_TEMPLATES = {
     "agent_billing_drafts": (
         "{invoice_count} draft invoice(s) for {property_name}, {billing_month}, "
         "are ready in the Billing Wizard."
+    ),
+    "tenant_invoice_published": (
+        "Your {billing_month} rent invoice for {property_name} is now published. "
+        "Review it in your tenant portal and pay via M-Pesa STK Push in the portal "
+        "or through WhatsApp."
+    ),
+    "staff_invoices_published": (
+        "{billing_month} invoices for {property_name} have been published. "
+        "Please review them in your staff portal."
     ),
     "director_invoice_waiver": (
         "A KES {amount} waiver request for {property_name}, unit {unit_code}, "
@@ -304,9 +325,16 @@ def queue_template_sms(
     actor=None,
     request=None,
     expires_at=None,
+    idempotency_key=None,
 ) -> SMSDelivery:
     if not isinstance(phone, str) or not phone.strip():
         raise ValueError("A recipient phone number is required.")
+    if idempotency_key is not None and (
+        not isinstance(idempotency_key, str)
+        or len(idempotency_key) != 64
+        or any(character not in "0123456789abcdef" for character in idempotency_key)
+    ):
+        raise ValueError("The SMS idempotency key must be a 64-character lowercase hex digest.")
     if not sms_backend_is_configured():
         raise ImproperlyConfigured(
             "AUTH_SMS_BACKEND must be configured before SMS messages can be queued."
@@ -314,14 +342,23 @@ def queue_template_sms(
     message = render_sms_template(template_name, context)
     fernet = _fernet()
     with transaction.atomic():
-        delivery = SMSDelivery.objects.create(
-            template_name=template_name,
-            recipient_encrypted=fernet.encrypt(phone.strip().encode("utf-8")),
-            message_encrypted=fernet.encrypt(message.encode("utf-8")),
-            expires_at=expires_at,
-            created_by=actor if getattr(actor, "is_authenticated", False) else None,
-        )
-        _audit_delivery(request, actor, "sms.queued", delivery)
+        defaults = {
+            "template_name": template_name,
+            "recipient_encrypted": fernet.encrypt(phone.strip().encode("utf-8")),
+            "message_encrypted": fernet.encrypt(message.encode("utf-8")),
+            "expires_at": expires_at,
+            "created_by": actor if getattr(actor, "is_authenticated", False) else None,
+        }
+        if idempotency_key is None:
+            delivery = SMSDelivery.objects.create(**defaults)
+            created = True
+        else:
+            delivery, created = SMSDelivery.objects.get_or_create(
+                idempotency_key=idempotency_key,
+                defaults=defaults,
+            )
+        if created:
+            _audit_delivery(request, actor, "sms.queued", delivery)
     return delivery
 
 

@@ -323,6 +323,20 @@ def _send_staff_activation_email(
     )
 
 
+def _activation_email_failure_reason(error):
+    if isinstance(error, ImproperlyConfigured):
+        return "provider configuration is missing or invalid"
+    status = re.search(r"\bHTTP (\d{3})\b", str(error))
+    if status:
+        return f"provider rejected the request (HTTP {status.group(1)})"
+    message = str(error).lower()
+    if "timed out" in message:
+        return "provider request timed out"
+    if "could not be reached" in message:
+        return "provider could not be reached"
+    return "provider delivery failed"
+
+
 def _queue_staff_role_added_sms(user, agency, role_names, actor, request):
     queue_template_sms(
         user.profile.phone,
@@ -338,7 +352,7 @@ def _queue_staff_role_added_sms(user, agency, role_names, actor, request):
 
 
 def _landlord_activation_delivery_warning(sms_queued):
-    return "" if sms_queued else "The activation SMS could not be queued. Please retry the invitation."
+    return "" if sms_queued else "The welcome SMS could not be queued. Please retry the invitation."
 
 
 def _queue_landlord_activation_sms(request, landlord, challenge, code):
@@ -346,18 +360,15 @@ def _queue_landlord_activation_sms(request, landlord, challenge, code):
         raise ImproperlyConfigured(
             "PUBLIC_SITE_URL must be configured for landlord activation."
         )
-    activation_url = f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate"
     queue_template_sms(
         landlord.phone,
-        "landlord_activation",
+        "landlord_welcome",
         {
             "landlord_name": landlord.name,
-            "activation_url": activation_url,
-            "code": code,
+            "login_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/login?mode=phone-otp",
         },
         actor=request.user,
         request=request,
-        expires_at=challenge.expires_at,
     )
 
 
@@ -418,14 +429,21 @@ def _send_move_in_invoice_activation(request, invoice_id, *, force=False):
 
     sync_move_in_occupancy(invoice.tenancy_id)
     tenant = invoice.tenancy.tenant
-    if tenant.portal_user_id:
+    now = timezone.now()
+    failed_welcome_exists = TenantActivationChallenge.objects.filter(
+        tenant=tenant,
+        unit=invoice.tenancy.unit,
+        phone_verification_required=True,
+        email_delivery_error__gt="",
+    ).exists()
+    if tenant.portal_user_id and not failed_welcome_exists:
         return None
     if not settings.PUBLIC_SITE_URL:
         return {
             "activation_email_sent": False,
             "activation_email_error": None,
             "activation_sms_queued": False,
-            "activation_sms_error": "PUBLIC_SITE_URL must be configured before sending tenant activation SMS.",
+            "activation_sms_error": "PUBLIC_SITE_URL must be configured before sending the tenant welcome SMS.",
         }
     if not tenant.phone:
         return {
@@ -435,7 +453,16 @@ def _send_move_in_invoice_activation(request, invoice_id, *, force=False):
             "activation_sms_error": "The tenant has no phone number.",
         }
 
-    now = timezone.now()
+    try:
+        _ensure_tenant_portal_account(tenant)
+    except (DatabaseError, IntegrityError, ValidationError, ValueError) as exc:
+        return {
+            "activation_email_sent": False,
+            "activation_email_error": None,
+            "activation_sms_queued": False,
+            "activation_sms_error": str(exc),
+        }
+
     token = secrets.token_urlsafe(32)
     activation_code = _new_tenant_activation_code()
     with transaction.atomic():
@@ -480,31 +507,28 @@ def _send_move_in_invoice_activation(request, invoice_id, *, force=False):
             expires_at=now + timedelta(hours=48),
         )
 
-    activation_url = f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate"
     try:
         queue_template_sms(
             tenant.phone,
-            "tenant_activation",
+            "tenant_welcome",
             {
                 "tenant_name": tenant.name,
-                "activation_url": activation_url,
-                "code": activation_code,
+                "login_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/login?mode=phone-otp",
             },
             actor=request.user,
             request=request,
-            expires_at=challenge.expires_at,
         )
     except (ImproperlyConfigured, RuntimeError, ValueError, OSError) as exc:
         challenge.expires_at = timezone.now()
         challenge.save(update_fields=["expires_at"])
         challenge.email_delivery_error = str(exc)[:500]
         challenge.save(update_fields=["email_delivery_error"])
-        logger.error("Could not queue a paid move-in activation SMS (%s).", type(exc).__name__)
+        logger.error("Could not queue a paid move-in welcome SMS (%s).", type(exc).__name__)
         return {
             "activation_email_sent": False,
             "activation_email_error": None,
             "activation_sms_queued": False,
-            "activation_sms_error": f"Payment is confirmed, but the tenant activation SMS was not queued: {exc}",
+            "activation_sms_error": f"Payment is confirmed, but the tenant welcome SMS was not queued: {exc}",
         }
 
     record_audit_event(
@@ -1029,6 +1053,94 @@ def _agency_account_membership(profile, user, agency):
         if legacy_roles:
             membership.roles.add(*legacy_roles)
     return membership
+
+
+@transaction.atomic
+def _ensure_tenant_portal_account(tenant, existing_user=None):
+    user_model = get_user_model()
+    user = existing_user or tenant.portal_user
+    email = (tenant.email or "").strip().lower()
+    if user is None and email:
+        candidate = user_model.objects.filter(
+            Q(email__iexact=email) | Q(username__iexact=email)
+        ).select_related("profile").first()
+        if candidate is not None:
+            profile = getattr(candidate, "profile", None)
+            if (
+                not candidate.is_active
+                or profile is None
+                or profile.phone != tenant.phone
+                or (
+                    profile.id_or_registration_number.strip()
+                    and tenant.national_id_or_passport
+                    and profile.id_or_registration_number.strip().casefold()
+                    != tenant.national_id_or_passport.strip().casefold()
+                )
+                or not _user_is_associated_with_agency(
+                    candidate,
+                    tenant.branch.agency,
+                )
+            ):
+                raise ValueError(
+                    "The matching email belongs to an account that cannot be linked to this tenant."
+                )
+            user = candidate
+    if user is None:
+        username = email or tenant.phone
+        account_conflict = Q(username__iexact=username)
+        if email:
+            account_conflict |= Q(email__iexact=email)
+        if user_model.objects.filter(account_conflict).exists():
+            raise ValueError(
+                "The tenant email or phone is already associated with another account."
+            )
+        if UserProfile.objects.filter(phone=tenant.phone).exists():
+            raise ValueError(
+                "The tenant phone number is already associated with another account."
+            )
+        user = user_model.objects.create_user(
+            username=username,
+            email=email,
+            is_active=True,
+            is_staff=False,
+            is_superuser=False,
+        )
+        user.set_unusable_password()
+        user.save(update_fields=["password"])
+
+    profile = UserProfile.objects.filter(user=user).first()
+    if profile is None:
+        profile = UserProfile(
+            user=user,
+            name=tenant.name,
+            phone=tenant.phone,
+            id_or_registration_number=tenant.national_id_or_passport,
+        )
+        profile.full_clean()
+        profile.save()
+    else:
+        if profile.phone and profile.phone != tenant.phone:
+            raise ValueError("The account phone number does not match tenant records.")
+        profile.phone = tenant.phone
+        if not profile.id_or_registration_number and tenant.national_id_or_passport:
+            profile.id_or_registration_number = tenant.national_id_or_passport
+        profile.full_clean()
+        profile.save(update_fields=["phone", "id_or_registration_number"])
+
+    if not user.is_active:
+        user.is_active = True
+        user.save(update_fields=["is_active"])
+    role, _ = Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)
+    user.groups.add(role)
+    profile.branches.add(tenant.branch)
+    membership = _agency_account_membership(profile, user, tenant.branch.agency)
+    membership.branches.add(tenant.branch)
+    membership.roles.add(role)
+    if tenant.portal_user_id != user.pk or tenant.is_provisional:
+        tenant.portal_user = user
+        tenant.is_provisional = False
+        tenant.save(update_fields=["portal_user", "is_provisional", "updated_at"])
+    return user
 
 
 def _is_caretaker(user):
@@ -7851,6 +7963,12 @@ def director_staff(request):
         except (ImproperlyConfigured, RuntimeError, smtplib.SMTPException, OSError) as mail_error:
             if existing_account_user is None:
                 challenge.delete()
+            logger.warning(
+                "Staff activation email delivery failed via %s: %s (%s).",
+                settings.EMAIL_DELIVERY_BACKEND,
+                _activation_email_failure_reason(mail_error),
+                type(mail_error).__name__,
+            )
             record_audit_event(
                 request,
                 "agency_staff.activation_email_failed",
@@ -8084,6 +8202,12 @@ def resend_staff_activation(request, membership_id):
     except (ImproperlyConfigured, RuntimeError, smtplib.SMTPException, OSError) as error:
         if challenge.existing_user_id is None:
             challenge.delete()
+        logger.warning(
+            "Staff activation email delivery failed via %s: %s (%s).",
+            settings.EMAIL_DELIVERY_BACKEND,
+            _activation_email_failure_reason(error),
+            type(error).__name__,
+        )
         record_audit_event(
             request,
             "agency_staff.activation_email_failed",
@@ -8434,6 +8558,235 @@ def _is_residential_only_account(user):
     return bool(roles & residential_roles) and roles.issubset(residential_roles)
 
 
+def _pending_residential_account(phone):
+    candidates = []
+    tenants = (
+        Tenant.objects.filter(
+            phone=phone,
+            tenancies__status=Tenancy.STATUS_ACTIVE,
+        )
+        .select_related("portal_user__profile", "branch__agency")
+        .distinct()
+    )
+    for tenant in tenants:
+        user = tenant.portal_user
+        if (
+            user is not None
+            and user.is_active
+            and _has_role(user, TENANT_PORTAL_ROLE)
+        ):
+            continue
+        candidates.append(
+            (PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION, tenant, user)
+        )
+
+    landlords = Landlord.objects.filter(phone=phone).select_related(
+        "portal_user__profile",
+        "branch__agency",
+    )
+    for landlord in landlords:
+        pending_link = (
+            LandlordActivationChallenge.objects.filter(
+                landlord=landlord,
+                expires_at__gt=timezone.now(),
+            )
+            .select_related("existing_user__profile")
+            .order_by("-created_at")
+            .first()
+        )
+        user = landlord.portal_user or (
+            pending_link.existing_user if pending_link else None
+        )
+        if user is None:
+            continue
+        if (
+            user.is_active
+            and landlord.portal_user_id == user.pk
+            and _has_role(user, LANDLORD_PORTAL_ROLE)
+        ):
+            continue
+        candidates.append(
+            (PhoneOTPChallenge.PURPOSE_LANDLORD_ACTIVATION, landlord, user)
+        )
+
+    return candidates[0] if len(candidates) == 1 else None, len(candidates)
+
+
+def _activate_tenant_from_phone_otp(tenant, existing_user=None):
+    if not Tenancy.objects.filter(
+        tenant=tenant,
+        status=Tenancy.STATUS_ACTIVE,
+    ).exists():
+        raise ValueError("An active tenancy is required to activate this account.")
+    if tenant.portal_user_id and existing_user and tenant.portal_user_id != existing_user.pk:
+        raise ValueError("The tenant is already linked to another account.")
+
+    user_model = get_user_model()
+    user = existing_user or tenant.portal_user
+    email = (tenant.email or "").strip().lower()
+    if user is None and email:
+        user = user_model.objects.filter(
+            Q(email__iexact=email) | Q(username__iexact=email)
+        ).select_related("profile").first()
+
+    profile = UserProfile.objects.filter(user=user).first() if user else None
+    if user is not None and (
+        profile is None
+        or profile.phone != tenant.phone
+        or (
+            tenant.national_id_or_passport
+            and profile.id_or_registration_number.strip().casefold()
+            not in {"", tenant.national_id_or_passport.strip().casefold()}
+        )
+        or (
+            email
+            and user.email
+            and user.email.strip().casefold() != email.casefold()
+        )
+    ):
+        raise ValueError("The account contact details do not match tenant records.")
+    if (
+        user is not None
+        and tenant.portal_user_id != user.pk
+        and not _user_is_associated_with_agency(user, tenant.branch.agency)
+    ):
+        raise ValueError("The account is not associated with this agency.")
+
+    if user is None:
+        username = email or tenant.phone
+        if user_model.objects.filter(
+            Q(username__iexact=username)
+            | (Q(email__iexact=email) if email else Q(pk__isnull=True))
+        ).exists():
+            raise ValueError("An account already uses this email or phone number.")
+        user = user_model.objects.create_user(
+            username=username,
+            email=email,
+            is_active=True,
+        )
+        user.set_unusable_password()
+        user.save(update_fields=["password"])
+        profile = UserProfile(
+            user=user,
+            name=tenant.name,
+            phone=tenant.phone,
+            id_or_registration_number=tenant.national_id_or_passport,
+        )
+        profile.full_clean()
+        profile.save()
+    else:
+        profile.phone = tenant.phone
+        if not profile.id_or_registration_number and tenant.national_id_or_passport:
+            profile.id_or_registration_number = tenant.national_id_or_passport
+        profile.full_clean()
+        profile.save(update_fields=["phone", "id_or_registration_number"])
+        update_fields = []
+        if not user.is_active:
+            user.is_active = True
+            user.set_unusable_password()
+            update_fields.extend(["is_active", "password"])
+        if not user.email and email:
+            user.email = email
+            update_fields.append("email")
+        if update_fields:
+            user.save(update_fields=update_fields)
+
+    profile.branches.add(tenant.branch)
+    tenant.portal_user = user
+    tenant.is_provisional = False
+    tenant.phone_verified_at = timezone.now()
+    tenant.save(
+        update_fields=[
+            "portal_user",
+            "is_provisional",
+            "phone_verified_at",
+            "updated_at",
+        ]
+    )
+    role, _ = Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)
+    user.groups.add(role)
+    membership = _agency_account_membership(profile, user, tenant.branch.agency)
+    membership.branches.add(tenant.branch)
+    membership.roles.add(role)
+    TenantActivationChallenge.objects.filter(
+        tenant=tenant,
+        used_at__isnull=True,
+    ).update(used_at=timezone.now())
+    MoveInSettlement.objects.filter(
+        tenant=tenant,
+        status__in={
+            MoveInSettlement.STATUS_PAID,
+            MoveInSettlement.STATUS_MOVE_IN_PENDING,
+        },
+    ).update(
+        status=MoveInSettlement.STATUS_ACTIVE,
+        activated_at=timezone.now(),
+    )
+    return user
+
+
+def _activate_landlord_from_phone_otp(landlord, existing_user=None):
+    if landlord.portal_user_id and existing_user and landlord.portal_user_id != existing_user.pk:
+        raise ValueError("The landlord is already linked to another account.")
+
+    if existing_user is None and landlord.portal_user_id is None:
+        pending_link = (
+            LandlordActivationChallenge.objects.filter(
+                landlord=landlord,
+                expires_at__gt=timezone.now(),
+            )
+            .select_related("existing_user")
+            .order_by("-created_at")
+            .first()
+        )
+        existing_user = pending_link.existing_user if pending_link else None
+    user = existing_user or landlord.portal_user
+    if user is None:
+        raise ValueError("The landlord account is not ready for activation.")
+    if Landlord.objects.filter(portal_user=user).exclude(pk=landlord.pk).exists():
+        raise ValueError("This account is already linked to another landlord.")
+
+    profile = UserProfile.objects.filter(user=user).first()
+    if (
+        profile is None
+        or profile.phone != landlord.phone
+        or (
+            profile.id_or_registration_number.strip()
+            and profile.id_or_registration_number.strip().casefold()
+            != landlord.id_or_registration_number.strip().casefold()
+        )
+        or (
+            landlord.email
+            and user.email
+            and landlord.email.strip().casefold() != user.email.strip().casefold()
+        )
+    ):
+        raise ValueError("The account contact details do not match landlord records.")
+
+    update_fields = []
+    if not user.is_active:
+        user.is_active = True
+        user.set_unusable_password()
+        update_fields.extend(["is_active", "password"])
+    if not user.email and landlord.email:
+        user.email = landlord.email.strip().lower()
+        update_fields.append("email")
+    if update_fields:
+        user.save(update_fields=update_fields)
+
+    if landlord.portal_user_id != user.pk:
+        landlord.portal_user = user
+        landlord.save(update_fields=["portal_user", "updated_at"])
+    profile.branches.add(landlord.branch)
+    role, _ = Group.objects.get_or_create(name=LANDLORD_PORTAL_ROLE)
+    user.groups.add(role)
+    membership = _agency_account_membership(profile, user, landlord.branch.agency)
+    membership.branches.add(landlord.branch)
+    membership.roles.add(role)
+    LandlordActivationChallenge.objects.filter(landlord=landlord).delete()
+    return user
+
+
 @require_POST
 def request_phone_login_otp(request):
     body = _json_body(request)
@@ -8452,7 +8805,12 @@ def request_phone_login_otp(request):
     now = timezone.now()
     recent_challenge = PhoneOTPChallenge.objects.filter(
         phone=phone,
-        purpose=PhoneOTPChallenge.PURPOSE_LOGIN,
+        purpose__in=(
+            PhoneOTPChallenge.PURPOSE_LOGIN,
+            PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION,
+            PhoneOTPChallenge.PURPOSE_LANDLORD_ACTIVATION,
+            PhoneOTPChallenge.PURPOSE_WHATSAPP_VERIFICATION,
+        ),
         created_at__gte=now
         - timedelta(seconds=settings.AUTH_SMS_RESEND_COOLDOWN_SECONDS),
     ).order_by("-created_at").first()
@@ -8483,21 +8841,45 @@ def request_phone_login_otp(request):
     if user is not None and not _residential_roles_for_user(user):
         user = None
 
+    target, candidate_count = _pending_residential_account(phone)
+    if candidate_count > 1:
+        target = None
+        user = None
+    purpose = PhoneOTPChallenge.PURPOSE_LOGIN
+    tenant = None
+    landlord = None
+    if target is not None:
+        purpose, account, target_user = target
+        user = target_user
+        if purpose == PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION:
+            tenant = account
+        else:
+            landlord = account
+    elif user is None:
+        purpose = PhoneOTPChallenge.PURPOSE_LOGIN
+
     PhoneOTPChallenge.objects.filter(
         phone=phone,
-        purpose=PhoneOTPChallenge.PURPOSE_LOGIN,
+        purpose__in=(
+            PhoneOTPChallenge.PURPOSE_LOGIN,
+            PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION,
+            PhoneOTPChallenge.PURPOSE_LANDLORD_ACTIVATION,
+            PhoneOTPChallenge.PURPOSE_WHATSAPP_VERIFICATION,
+        ),
         consumed_at__isnull=True,
     ).update(consumed_at=now)
     code = f"{secrets.randbelow(1_000_000):06d}"
     challenge = PhoneOTPChallenge.objects.create(
         phone=phone,
-        purpose=PhoneOTPChallenge.PURPOSE_LOGIN,
+        purpose=purpose,
         user=user,
+        tenant=tenant,
+        landlord=landlord,
         code_hash=make_password(code),
         expires_at=now
         + timedelta(seconds=settings.AUTH_SMS_CODE_LIFETIME_SECONDS),
     )
-    if user is not None:
+    if user is not None or tenant is not None or landlord is not None:
         try:
             queue_template_sms(
                 phone,
@@ -8518,17 +8900,20 @@ def request_phone_login_otp(request):
                 "The sign-in code could not be sent. Please try again later.",
                 "otp-delivery-unavailable",
             )
-        _record_auth_event(request, "login.otp_requested", user)
+        _record_auth_event(
+            request,
+            "login.otp_requested"
+            if purpose == PhoneOTPChallenge.PURPOSE_LOGIN
+            else "residential_activation.otp_requested",
+            user,
+        )
 
     return JsonResponse(
         {
             "challenge_id": challenge.pk,
             "expires_in_seconds": settings.AUTH_SMS_CODE_LIFETIME_SECONDS,
             "resend_after_seconds": settings.AUTH_SMS_RESEND_COOLDOWN_SECONDS,
-            "message": (
-                "If an active tenant or landlord account matches this number, "
-                "a sign-in code has been sent."
-            ),
+            "message": "If a tenant or landlord account matches this number, a code has been sent.",
         },
         status=202,
     )
@@ -8557,10 +8942,14 @@ def verify_phone_login_otp(request):
     with transaction.atomic():
         challenge = (
             PhoneOTPChallenge.objects.select_for_update(of=("self",))
-            .select_related("user")
+            .select_related("user", "tenant__branch__agency", "landlord__branch__agency")
             .filter(
                 pk=challenge_id,
-                purpose=PhoneOTPChallenge.PURPOSE_LOGIN,
+                purpose__in=(
+                    PhoneOTPChallenge.PURPOSE_LOGIN,
+                    PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION,
+                    PhoneOTPChallenge.PURPOSE_LANDLORD_ACTIVATION,
+                ),
             )
             .first()
         )
@@ -8588,32 +8977,52 @@ def verify_phone_login_otp(request):
                 "The sign-in code is invalid or expired. Request a new code.",
                 "invalid-otp",
             )
-        elif (
-            challenge.user is None
-            or not challenge.user.is_active
-            or not UserProfile.objects.filter(
-                user=challenge.user,
-                phone=challenge.phone,
-            ).exists()
-            or not _residential_roles_for_user(challenge.user)
-        ):
-            challenge.consumed_at = timezone.now()
-            challenge.save(update_fields=["consumed_at"])
-            response = _problem(
-                401,
-                "Invalid sign-in code",
-                "The sign-in code is invalid or expired. Request a new code.",
-                "invalid-otp",
-            )
         else:
-            user = challenge.user
-            challenge.consumed_at = timezone.now()
-            challenge.save(update_fields=["consumed_at"])
-            Tenant.objects.filter(
-                portal_user=user,
-                phone=challenge.phone,
-                phone_verified_at__isnull=True,
-            ).update(phone_verified_at=timezone.now())
+            try:
+                with transaction.atomic():
+                    if challenge.purpose == PhoneOTPChallenge.PURPOSE_LOGIN:
+                        if (
+                            challenge.user is None
+                            or not challenge.user.is_active
+                            or not UserProfile.objects.filter(
+                                user=challenge.user,
+                                phone=challenge.phone,
+                            ).exists()
+                            or not _residential_roles_for_user(challenge.user)
+                        ):
+                            raise ValueError("The sign-in code is no longer valid.")
+                        user = challenge.user
+                        Tenant.objects.filter(
+                            portal_user=user,
+                            phone=challenge.phone,
+                            phone_verified_at__isnull=True,
+                        ).update(phone_verified_at=timezone.now())
+                    elif challenge.purpose == PhoneOTPChallenge.PURPOSE_TENANT_ACTIVATION:
+                        if challenge.tenant is None or challenge.tenant.phone != challenge.phone:
+                            raise ValueError("The tenant account is no longer valid.")
+                        user = _activate_tenant_from_phone_otp(
+                            challenge.tenant,
+                            challenge.user,
+                        )
+                    else:
+                        if challenge.landlord is None or challenge.landlord.phone != challenge.phone:
+                            raise ValueError("The landlord account is no longer valid.")
+                        user = _activate_landlord_from_phone_otp(
+                            challenge.landlord,
+                            challenge.user,
+                        )
+            except (IntegrityError, ValidationError, ValueError):
+                challenge.consumed_at = timezone.now()
+                challenge.save(update_fields=["consumed_at"])
+                response = _problem(
+                    409,
+                    "Account activation unavailable",
+                    "The account could not be activated with these details. Contact your agency for help.",
+                    "activation-unavailable",
+                )
+            else:
+                challenge.consumed_at = timezone.now()
+                challenge.save(update_fields=["consumed_at"])
 
     if response is not None:
         _record_auth_event(request, "login.otp_failed", user)
@@ -10206,7 +10615,7 @@ def property_officer_landlords(request):
                 user = user_model.objects.create_user(
                     username=email,
                     email=email,
-                    is_active=False,
+                    is_active=True,
                     is_staff=False,
                     is_superuser=False,
                 )
@@ -10220,26 +10629,29 @@ def property_officer_landlords(request):
                 )
                 profile.full_clean()
                 profile.save()
-                landlord.portal_user = user
-                landlord.save(update_fields=["portal_user", "updated_at"])
-                challenge, activation_code = _issue_landlord_activation(
-                    landlord,
-                    existing_user=None,
-                )
             else:
                 user = existing_account_user
+                profile = user.profile
+            landlord.portal_user = user
+            landlord.save(update_fields=["portal_user", "updated_at"])
+            landlord_role, _ = Group.objects.get_or_create(name=LANDLORD_PORTAL_ROLE)
+            user.groups.add(landlord_role)
+            profile.branches.add(landlord.branch)
+            landlord_membership = _agency_account_membership(
+                profile,
+                user,
+                landlord.branch.agency,
+            )
+            landlord_membership.branches.add(landlord.branch)
+            landlord_membership.roles.add(landlord_role)
             landlord = Landlord.objects.select_related("branch", "portal_user").get(pk=landlord.pk)
             challenge, activation_code = _issue_landlord_activation(
                 landlord,
-                existing_user=existing_account_user,
+                existing_user=None,
             )
             record_audit_event(
                 request,
-                (
-                    "landlord.portal_account_link_pending"
-                    if existing_account_user is not None
-                    else "landlord.portal_account_invited"
-                ),
+                "landlord.portal_account_onboarded",
                 "Landlord",
                 new_values={
                     "landlord_id": landlord.pk,
@@ -10283,7 +10695,7 @@ def property_officer_landlords(request):
             challenge.delete()
             return JsonResponse(
                 {
-                    "detail": "The landlord account was created, but its activation SMS could not be queued. Retry the invitation from this page.",
+                    "detail": "The landlord account was created, but its welcome SMS could not be queued. Retry the invitation from this page.",
                     "landlord": _landlord_portal_account_payload(landlord),
                     "activation_email_sent": False,
                     "activation_sms_queued": False,
@@ -10338,10 +10750,8 @@ def resend_landlord_activation(request, landlord_id):
     _, error = _property_officer_membership(request.user, branch_id=landlord.branch_id)
     if error:
         return error
-    if landlord.portal_user_id is not None and landlord.portal_user.is_active:
-        return _problem(409, "Already activated", "This landlord account is already active.", "already-activated")
     if not landlord.phone:
-        return _problem(400, "Phone number required", "Add a phone number to the landlord record before sending an activation code.", "landlord-phone-required")
+        return _problem(400, "Phone number required", "Add a phone number to the landlord record before sending the welcome message.", "landlord-phone-required")
     last_challenge = landlord.activation_challenges.order_by("-created_at").first()
     if (
         last_challenge
@@ -10351,38 +10761,11 @@ def resend_landlord_activation(request, landlord_id):
         return _problem(
             429,
             "Please wait before resending",
-            "A landlord activation code was recently sent. Wait before requesting another.",
+            "A landlord welcome message was recently sent. Wait before requesting another.",
             "activation-resend-cooldown",
         )
 
-    existing_user = None
-    if landlord.portal_user_id is None:
-        user_model = get_user_model()
-        existing_user = user_model.objects.filter(
-            Q(username__iexact=landlord.email) | Q(email__iexact=landlord.email)
-        ).select_related("profile").first()
-        profile = getattr(existing_user, "profile", None) if existing_user else None
-        if (
-            existing_user is None
-            or not existing_user.is_active
-            or profile is None
-            or (existing_user.email or "").strip().casefold() != landlord.email.strip().casefold()
-            or profile.name.strip().casefold() != landlord.name.strip().casefold()
-            or profile.phone != landlord.phone
-            or profile.id_or_registration_number.strip().casefold()
-            != landlord.id_or_registration_number.strip().casefold()
-        ):
-            return _problem(
-                409,
-                "Account not invited",
-                "No active account matches this landlord's recorded name, contact details, and identity.",
-                "landlord-account-missing",
-            )
-
-    challenge, code = _issue_landlord_activation(
-        landlord,
-        existing_user=existing_user,
-    )
+    challenge, code = _issue_landlord_activation(landlord)
     activation_sms_queued = False
     try:
         _queue_landlord_activation_sms(request, landlord, challenge, code)
@@ -10394,7 +10777,7 @@ def resend_landlord_activation(request, landlord_id):
             "Landlord",
             new_values={
                 "landlord_id": landlord.pk,
-                "user_id": existing_user.pk if existing_user else landlord.portal_user_id,
+                "user_id": landlord.portal_user_id,
                 "error_type": type(sms_error).__name__,
             },
         )
@@ -10403,7 +10786,7 @@ def resend_landlord_activation(request, landlord_id):
         return _problem(
             503,
             "Activation unavailable",
-            "The activation SMS could not be queued. Retry the invitation.",
+            "The welcome SMS could not be queued. Retry the invitation.",
             "activation-delivery-failed",
         )
     record_audit_event(
@@ -10412,7 +10795,7 @@ def resend_landlord_activation(request, landlord_id):
         "Landlord",
         new_values={
             "landlord_id": landlord.pk,
-            "user_id": existing_user.pk if existing_user else landlord.portal_user_id,
+            "user_id": landlord.portal_user_id,
         },
     )
     return JsonResponse(
@@ -12869,7 +13252,13 @@ def landlord_move_in_settlements(request):
         return _problem(400, "Invalid request", "Expected a JSON object.", "invalid-request")
 
     if request.method == "POST":
-        required_text = ("tenantName", "tenantEmail", "tenantPhone", "expectedMoveInDate")
+        required_text = (
+            "tenantName",
+            "tenantEmail",
+            "tenantPhone",
+            "nationalIdOrPassport",
+            "expectedMoveInDate",
+        )
         if (
             isinstance(body.get("unitId"), bool)
             or body.get("unitId") in (None, "")
@@ -12878,7 +13267,12 @@ def landlord_move_in_settlements(request):
                 for key in required_text
             )
         ):
-            return _problem(400, "Invalid move-in reservation", "A unit, tenant name, email, phone, and move-in date are required.", "invalid-move-in-reservation")
+            return _problem(
+                400,
+                "Invalid move-in reservation",
+                "A unit, tenant name, email, phone, ID or passport number, and move-in date are required.",
+                "invalid-move-in-reservation",
+            )
         try:
             unit_id = int(body["unitId"])
             expected_move_in_date = date.fromisoformat(body["expectedMoveInDate"].strip())
@@ -12902,6 +13296,14 @@ def landlord_move_in_settlements(request):
         if amounts["rent_amount"] <= 0:
             return _problem(400, "Invalid move-in amount", "Rent must be greater than zero.", "invalid-move-in-amount")
         tenant_email = body["tenantEmail"].strip().lower()
+        tenant_identity = body["nationalIdOrPassport"].strip()
+        if len(tenant_identity) > 100:
+            return _problem(
+                400,
+                "Invalid move-in reservation",
+                "The tenant ID or passport number must be 100 characters or fewer.",
+                "invalid-move-in-reservation",
+            )
         try:
             validate_email(tenant_email)
             tenant_phone = _normalize_ke_phone(body["tenantPhone"].strip())
@@ -12965,6 +13367,7 @@ def landlord_move_in_settlements(request):
                     tenant_name=body["tenantName"].strip(),
                     tenant_email=tenant_email,
                     tenant_phone=tenant_phone,
+                    national_id_or_passport=tenant_identity,
                     utility_charges=utility_charges,
                     total_required=total_required,
                     outstanding_balance=total_required,
@@ -13376,16 +13779,14 @@ def _send_move_in_activation(
         or settlement.total_paid < settlement.total_required
         or settlement.deposit_paid_amount < settlement.deposit_total
     ):
-        return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending the activation code.", "activation-not-ready")
-    if not settlement.tenant_email or not settlement.expected_move_in_date:
-        return _problem(409, "Activation unavailable", "A tenant email and expected move-in date are required.", "activation-details-required")
+        return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending the tenant welcome SMS.", "activation-not-ready")
+    if not settlement.expected_move_in_date:
+        return _problem(409, "Onboarding unavailable", "An expected move-in date is required.", "move-in-date-required")
     if not settings.PUBLIC_SITE_URL:
-        return _problem(503, "Activation unavailable", "PUBLIC_SITE_URL must be configured before sending the activation SMS and shared activation-page URL.", "activation-url-not-configured")
+        return _problem(503, "Activation unavailable", "PUBLIC_SITE_URL must be configured before sending the tenant welcome SMS.", "activation-url-not-configured")
 
     user_model = get_user_model()
     actor = actor or request.user
-    token = secrets.token_urlsafe(32)
-    activation_code = _new_tenant_activation_code()
     now = timezone.now()
     created_tenant = False
     created_tenancy = False
@@ -13395,7 +13796,7 @@ def _send_move_in_activation(
     move_in_accounting = None
     move_in_document_keys = []
     existing_account_user = None
-    challenge = None
+    retry_welcome_sms = False
     try:
         with transaction.atomic():
             locked = MoveInSettlement.objects.select_for_update(of=("self",)).filter(
@@ -13404,12 +13805,15 @@ def _send_move_in_activation(
             ).select_related("unit", "tenant", "unit__property").first()
             if locked is None:
                 return _problem(404, "Settlement not found", "The settlement is unavailable in the active property.", "settlement-not-found")
+            retry_welcome_sms = bool(
+                locked.activation_sms_error and not locked.activation_sms_queued_at
+            )
             if (
                 locked.status != MoveInSettlement.STATUS_PAID
                 or locked.outstanding_balance > 0
                 or locked.deposit_paid_amount < locked.deposit_total
             ):
-                return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending the activation code.", "activation-not-ready")
+                return _problem(409, "Activation unavailable", "The full move-in balance and deposits must be paid before sending the tenant welcome SMS.", "activation-not-ready")
             if locked.activation_sms_queued_at and not force:
                 tenancy = Tenancy.objects.filter(
                     tenant=locked.tenant,
@@ -13449,7 +13853,7 @@ def _send_move_in_activation(
                 return JsonResponse(
                     {
                         "success": caretaker_sms_queued is not False,
-                        "message": f"Tenant activation SMS was already sent to {locked.tenant_phone}.",
+                        "message": f"Tenant welcome SMS was already sent to {locked.tenant_phone}.",
                         "activation_email_sent": False,
                         "activation_sms_queued": True,
                         "activation_email_error": None,
@@ -13490,7 +13894,7 @@ def _send_move_in_activation(
 
             tenant = locked.tenant
             existing_account_user = linked_existing_user
-            if existing_account_user is None:
+            if existing_account_user is None and locked.tenant_email:
                 existing_account_user = user_model.objects.filter(
                     Q(email__iexact=locked.tenant_email)
                     | Q(username__iexact=locked.tenant_email)
@@ -13563,7 +13967,7 @@ def _send_move_in_activation(
                     whatsapp_opted_in_at=timezone.now() if locked.whatsapp_opt_in else None,
                     phone=locked.tenant_phone,
                     email=locked.tenant_email,
-                    is_provisional=existing_account_user is None,
+                    is_provisional=False,
                     portal_user=existing_account_user,
                 )
                 tenant.full_clean()
@@ -13597,32 +14001,6 @@ def _send_move_in_activation(
                     "Tenant record differs",
                     "The existing tenant record does not match the move-in KYC details.",
                     "tenant-record-mismatch",
-                )
-
-            if existing_account_user:
-                role, _ = Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)
-                existing_account_user.groups.add(role)
-                existing_profile = getattr(existing_account_user, "profile", None)
-                if existing_profile is not None:
-                    if (
-                        locked.national_id_or_passport
-                        and not existing_profile.id_or_registration_number.strip()
-                    ):
-                        existing_profile.id_or_registration_number = (
-                            locked.national_id_or_passport.strip()
-                        )
-                        existing_profile.save(update_fields=["id_or_registration_number"])
-                    membership = _agency_account_membership(
-                        existing_profile,
-                        existing_account_user,
-                        tenant.branch.agency,
-                    )
-                    membership.branches.add(tenant.branch)
-                    membership.roles.add(role)
-                tenant.portal_user = existing_account_user
-                tenant.is_provisional = False
-                tenant.save(
-                    update_fields=["portal_user", "is_provisional", "updated_at"]
                 )
 
             tenancy = Tenancy.objects.filter(
@@ -13676,6 +14054,8 @@ def _send_move_in_activation(
                         created_by=actor,
                     )
 
+            _ensure_tenant_portal_account(tenant, existing_account_user)
+
             locked.save(update_fields=["tenant", "updated_at"])
             charge_audit_events = _materialize_move_in_unit_charges(locked.unit, locked)
             move_in_accounting = _materialize_move_in_payment(
@@ -13686,21 +14066,7 @@ def _send_move_in_activation(
                 identity_document,
                 assigned_caretaker,
             )
-            if existing_account_user is None:
-                TenantActivationChallenge.objects.filter(
-                    tenant=tenant,
-                    unit=locked.unit,
-                    used_at__isnull=True,
-                ).update(used_at=now)
-                challenge = TenantActivationChallenge.objects.create(
-                    tenant=tenant,
-                    unit=locked.unit,
-                    token_hash=_activation_hash(token),
-                    code_hash=_activation_hash(activation_code),
-                    phone_verification_required=True,
-                    expires_at=now + timedelta(hours=48),
-                )
-            else:
+            if existing_account_user is not None:
                 TenantActivationChallenge.objects.filter(
                     tenant=tenant,
                     unit=locked.unit,
@@ -13715,7 +14081,7 @@ def _send_move_in_activation(
             if isinstance(exc, ValueError)
             else "The activation could not be prepared because the tenant or unit conflicts with existing records."
         )
-        return _problem(409, "Activation unavailable", detail, "activation-conflict")
+        return _problem(409, "Onboarding unavailable", detail, "onboarding-conflict")
     except (BotoCoreError, ClientError, ImproperlyConfigured, OSError) as exc:
         _cleanup_tenant_evidence(move_in_document_keys)
         logger.exception("Could not store move-in documents (%s).", type(exc).__name__)
@@ -13746,7 +14112,7 @@ def _send_move_in_activation(
                 "name": tenant.name,
                 "email": tenant.email,
                 "phone": tenant.phone,
-                "is_provisional": True,
+                "is_provisional": False,
             },
         )
     if created_tenancy:
@@ -13823,43 +14189,39 @@ def _send_move_in_activation(
                 },
             )
     sms_error = None
-    if challenge:
+    if existing_account_user is None or retry_welcome_sms:
         record_audit_event(
             request,
-            "tenant_activation.issued",
-            "TenantActivationChallenge",
+            "tenant.welcome_sms_queued",
+            "Tenant",
             new_values={
-                "id": challenge.pk,
                 "tenant_id": tenant.pk,
                 "tenancy_id": tenancy.pk,
                 "settlement_id": locked.pk,
-                "expires_at": challenge.expires_at.isoformat(),
+                "portal_user_id": tenant.portal_user_id,
             },
         )
-        activation_url = f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate"
         try:
             queue_template_sms(
                 locked.tenant_phone,
-                "tenant_activation",
+                "tenant_welcome",
                 {
                     "tenant_name": locked.tenant_name,
-                    "activation_url": activation_url,
-                    "code": activation_code,
+                    "login_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/login?mode=phone-otp",
                 },
                 actor=actor,
                 request=request,
-                expires_at=challenge.expires_at,
             )
         except (DatabaseError, ImproperlyConfigured, RuntimeError, ValueError, OSError) as exc:
             sms_error = str(exc)
             locked.activation_sms_error = sms_error
             locked.save(update_fields=["activation_sms_error", "updated_at"])
-            logger.error("Could not queue a move-in activation SMS (%s).", type(exc).__name__)
+            logger.error("Could not queue a move-in welcome SMS (%s).", type(exc).__name__)
         else:
             locked.activation_sms_queued_at = timezone.now()
             locked.activation_sms_error = ""
             locked.save(update_fields=["activation_sms_queued_at", "activation_sms_error", "updated_at"])
-    else:
+    elif existing_account_user is not None:
         record_audit_event(
             request,
             "tenant.account_linked",
@@ -13874,7 +14236,7 @@ def _send_move_in_activation(
 
     tenant_link_sms_queued = None
     tenant_link_sms_error = None
-    if existing_account_user is not None:
+    if existing_account_user is not None and not retry_welcome_sms:
         tenant_link_sms_queued, tenant_link_sms_error = (
             _queue_tenant_account_link_notification(locked, actor, request)
         )
@@ -13889,7 +14251,10 @@ def _send_move_in_activation(
     else:
         caretaker_sms_queued, caretaker_sms_error = None, None
     activation_email_sent = False
-    activation_sms_queued = bool(challenge) and sms_error is None
+    activation_sms_queued = (
+        (existing_account_user is None or retry_welcome_sms)
+        and sms_error is None
+    )
     all_messages_queued = (
         (
             (
@@ -13900,17 +14265,17 @@ def _send_move_in_activation(
         )
         and caretaker_sms_queued is not False
     )
-    if existing_account_user is not None:
+    if existing_account_user is not None and not retry_welcome_sms:
         message = (
             "Existing account linked and tenancy notification SMS queued."
             if tenant_link_sms_queued
             else "Existing account linked, but the tenancy notification SMS could not be queued."
         )
     elif all_messages_queued:
-        message = "Tenant activation and move-in inspection SMS messages are queued."
+        message = "Tenant welcome and move-in inspection SMS messages are queued."
     else:
         message = (
-            "Tenant account is ready, but one or more activation or inspection "
+            "Tenant account is ready, but one or more welcome or inspection "
             "messages could not be queued."
         )
     activation_result = {
@@ -23159,7 +23524,7 @@ def _issue_tenant_activation_challenge(request, tenancy):
         return _problem(
             503,
             "Activation unavailable",
-            "PUBLIC_SITE_URL must be configured before sending tenant activation SMS.",
+            "PUBLIC_SITE_URL must be configured before sending the tenant welcome SMS.",
             "activation-url-not-configured",
         )
     if not tenancy.tenant.phone:
@@ -23168,6 +23533,15 @@ def _issue_tenant_activation_challenge(request, tenancy):
             "Activation unavailable",
             "A registered tenant phone number is required for activation.",
             "activation-phone-required",
+        )
+    try:
+        _ensure_tenant_portal_account(tenancy.tenant)
+    except (IntegrityError, ValidationError, ValueError) as error:
+        return _problem(
+            409,
+            "Tenant account unavailable",
+            str(error),
+            "tenant-account-unavailable",
         )
     token = secrets.token_urlsafe(32)
     activation_code = _new_tenant_activation_code()
@@ -23189,24 +23563,22 @@ def _issue_tenant_activation_challenge(request, tenancy):
     try:
         queue_template_sms(
             tenancy.tenant.phone,
-            "tenant_activation",
+            "tenant_welcome",
             {
                 "tenant_name": tenancy.tenant.name,
-                "activation_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate",
-                "code": activation_code,
+                "login_url": f"{settings.PUBLIC_SITE_URL.rstrip('/')}/login?mode=phone-otp",
             },
             actor=request.user,
             request=request,
-            expires_at=challenge.expires_at,
         )
     except (ImproperlyConfigured, RuntimeError, ValueError, OSError) as exc:
         challenge.expires_at = timezone.now()
         challenge.save(update_fields=["expires_at"])
-        logger.error("Could not queue tenant activation SMS (%s).", type(exc).__name__)
+        logger.error("Could not queue tenant welcome SMS (%s).", type(exc).__name__)
         return _problem(
             503,
             "Activation SMS unavailable",
-            "The tenant activation SMS could not be queued. Retry after checking the SMS service.",
+            "The tenant welcome SMS could not be queued. Retry after checking the SMS service.",
             "activation-sms-failed",
         )
     record_audit_event(

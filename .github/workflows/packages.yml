@@ -78,7 +78,8 @@ jobs:
           DJANGO_DEBUG: "0"
           DJANGO_ALLOWED_HOSTS: localhost
           CORS_ALLOWED_ORIGINS: http://localhost
-          AUTH_SMS_BACKEND: ""
+          AUTH_SMS_BACKEND: users.sms.SoftlinkSMSBackend
+          SOFTLINK_SMS_API_KEY: ci-placeholder-sms-key
           POSTGRES_DB: legacy_core
           POSTGRES_USER: legacy
           POSTGRES_PASSWORD: ci-placeholder-password

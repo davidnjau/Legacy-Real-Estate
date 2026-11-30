@@ -1,4 +1,5 @@
 import calendar
+import hashlib
 import logging
 from datetime import date, time, timedelta
 
@@ -24,6 +25,7 @@ from users.models import (
     Property,
     PropertyCaretakerAssignment,
     MeterReading,
+    SMSDelivery,
     Tenancy,
     UserProfile,
     UtilityConfiguration,
@@ -137,6 +139,86 @@ def _notify_property_officers(property_obj, period_start, invoice_count):
         )
         for profile in _property_officers(property_obj)
     )
+
+
+def _invoice_reviewers(property_obj):
+    branch = property_obj.branch
+    branch_roles = ("Branch Manager", "Accountant", PROPERTY_OFFICER_ROLE)
+    return UserProfile.objects.filter(
+        Q(
+            agency_memberships__agency_id=branch.agency_id,
+            agency_memberships__is_active=True,
+            agency_memberships__branches=branch,
+            agency_memberships__roles__name__in=branch_roles,
+        )
+        | Q(
+            agency_memberships__agency_id=branch.agency_id,
+            agency_memberships__is_active=True,
+            agency_memberships__roles__name=SUPER_ADMIN_ROLE,
+        )
+        | Q(user__groups__name__in=branch_roles, branches=branch)
+        | Q(user__groups__name=SUPER_ADMIN_ROLE)
+        | Q(user__is_superuser=True)
+    ).filter(user__is_active=True).select_related("user").distinct()
+
+
+def _publication_idempotency_key(*parts):
+    value = ":".join(str(part) for part in parts)
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _notify_invoice_publication(property_obj, period_start):
+    invoices = Invoice.objects.filter(
+        tenancy__unit__property=property_obj,
+        period_start=period_start,
+        status=Invoice.STATUS_ISSUED,
+    ).select_related("tenancy__tenant")
+    if not invoices.exists():
+        return {"tenants": 0, "staff": 0}
+
+    billing_month = period_start.strftime("%B %Y")
+    tenants = {}
+    for invoice in invoices:
+        tenant = invoice.tenancy.tenant
+        tenants[tenant.pk] = tenant
+
+    tenant_notices = 0
+    for tenant in tenants.values():
+        if not tenant.phone:
+            continue
+        key = _publication_idempotency_key(
+            "tenant-invoice-published",
+            property_obj.pk,
+            tenant.pk,
+            period_start.isoformat(),
+        )
+        existed = SMSDelivery.objects.filter(idempotency_key=key).exists()
+        queue_template_sms(
+            tenant.phone,
+            "tenant_invoice_published",
+            {
+                "billing_month": billing_month,
+                "property_name": property_obj.name,
+            },
+            idempotency_key=key,
+        )
+        tenant_notices += not existed
+
+    staff_notices = sum(
+        _queue_property_notification(
+            property_obj,
+            profile.user,
+            period_start,
+            BillingNotification.TYPE_INVOICES_PUBLISHED,
+            "staff_invoices_published",
+            {
+                "billing_month": billing_month,
+                "property_name": property_obj.name,
+            },
+        )
+        for profile in _invoice_reviewers(property_obj)
+    )
+    return {"tenants": tenant_notices, "staff": staff_notices}
 
 
 def queue_waiver_director_notifications(waiver):
@@ -286,7 +368,14 @@ def run_monthly_billing_cycle():
     next_period = _next_month(current_period)
     billing_day = _monthly_invoice_draft_day(today.year, today.month)
     reading_open_day = caretaker_water_readings_open_date(today).day
-    summary = {"caretakers_notified": 0, "drafts_created": 0, "drafts_published": 0, "held": []}
+    summary = {
+        "caretakers_notified": 0,
+        "drafts_created": 0,
+        "drafts_published": 0,
+        "tenant_publication_notices": 0,
+        "staff_publication_notices": 0,
+        "held": [],
+    }
 
     if timezone.localtime().time() >= time(9, 0):
         if today.day == billing_day:
@@ -333,6 +422,21 @@ def run_monthly_billing_cycle():
     published, publication_holds = _publish_due_drafts(current_period)
     summary["drafts_published"] = published
     summary["held"].extend(publication_holds)
+    issued_properties = (
+        Invoice.objects.filter(
+            period_start=current_period,
+            status=Invoice.STATUS_ISSUED,
+            tenancy__unit__property__branch__agency__is_active=True,
+        )
+        .values_list("tenancy__unit__property_id", flat=True)
+        .distinct()
+    )
+    for property_obj in Property.objects.filter(pk__in=issued_properties).select_related(
+        "branch"
+    ):
+        notices = _notify_invoice_publication(property_obj, current_period)
+        summary["tenant_publication_notices"] += notices["tenants"]
+        summary["staff_publication_notices"] += notices["staff"]
     return summary
 
 

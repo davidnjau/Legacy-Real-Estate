@@ -64,9 +64,9 @@ services:
       SOFTLINK_EMAIL_API_KEY: ${SOFTLINK_EMAIL_API_KEY:?Set SOFTLINK_EMAIL_API_KEY}
       SOFTLINK_EMAIL_TIMEOUT_SECONDS: ${SOFTLINK_EMAIL_TIMEOUT_SECONDS:-10}
       DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-staging@legacyhomes.live}
-      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND}
+      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND:?Set AUTH_SMS_BACKEND}
       SOFTLINK_SMS_API_URL: ${SOFTLINK_SMS_API_URL:-https://api.softlinksms.co.ke/api/v1/sms}
-      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY}
+      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY:?Set SOFTLINK_SMS_API_KEY}
       SOFTLINK_SMS_TRAFFIC_CLASS: ${SOFTLINK_SMS_TRAFFIC_CLASS:-promotional}
       SOFTLINK_SMS_TIMEOUT_SECONDS: ${SOFTLINK_SMS_TIMEOUT_SECONDS:-10}
       WHATSAPP_BACKEND: ${WHATSAPP_BACKEND:-}
@@ -96,7 +96,8 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}@rabbitmq:5672//
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}
       OBJECT_STORAGE_ENDPOINT_URL: http://minio:9000
       OBJECT_STORAGE_ACCESS_KEY: ${OBJECT_STORAGE_ACCESS_KEY}
       OBJECT_STORAGE_SECRET_KEY: ${OBJECT_STORAGE_SECRET_KEY}
@@ -117,6 +118,17 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 10
 
   sms-worker:
     build:
@@ -127,9 +139,9 @@ services:
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
       DJANGO_DEBUG: ${DJANGO_DEBUG}
       DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
-      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND}
+      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND:?Set AUTH_SMS_BACKEND}
       SOFTLINK_SMS_API_URL: ${SOFTLINK_SMS_API_URL:-https://api.softlinksms.co.ke/api/v1/sms}
-      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY}
+      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY:?Set SOFTLINK_SMS_API_KEY}
       SOFTLINK_SMS_TRAFFIC_CLASS: ${SOFTLINK_SMS_TRAFFIC_CLASS:-promotional}
       SOFTLINK_SMS_TIMEOUT_SECONDS: ${SOFTLINK_SMS_TIMEOUT_SECONDS:-10}
       POSTGRES_DB: ${POSTGRES_DB}
@@ -143,7 +155,18 @@ services:
       postgres:
         condition: service_started
       core:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings'); import django; django.setup(); from django.db import connection; from users.sms import sms_backend_is_configured; connection.ensure_connection(); assert sms_backend_is_configured()",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   whatsapp-worker:
     build:
@@ -172,7 +195,7 @@ services:
       postgres:
         condition: service_started
       core:
-        condition: service_started
+        condition: service_healthy
 
   move-in-occupancy-scheduler:
     build:
@@ -196,7 +219,7 @@ services:
       postgres:
         condition: service_started
       core:
-        condition: service_started
+        condition: service_healthy
 
   celery-worker:
     build:
@@ -212,9 +235,9 @@ services:
       SOFTLINK_EMAIL_API_KEY: ${SOFTLINK_EMAIL_API_KEY:?Set SOFTLINK_EMAIL_API_KEY}
       SOFTLINK_EMAIL_TIMEOUT_SECONDS: ${SOFTLINK_EMAIL_TIMEOUT_SECONDS:-10}
       DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-staging@legacyhomes.live}
-      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND}
+      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND:?Set AUTH_SMS_BACKEND}
       SOFTLINK_SMS_API_URL: ${SOFTLINK_SMS_API_URL:-https://api.softlinksms.co.ke/api/v1/sms}
-      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY}
+      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY:?Set SOFTLINK_SMS_API_KEY}
       SOFTLINK_SMS_TRAFFIC_CLASS: ${SOFTLINK_SMS_TRAFFIC_CLASS:-promotional}
       SOFTLINK_SMS_TIMEOUT_SECONDS: ${SOFTLINK_SMS_TIMEOUT_SECONDS:-10}
       POSTGRES_DB: ${POSTGRES_DB}
@@ -222,7 +245,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}@rabbitmq:5672//
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}
     command: celery -A config worker --loglevel=INFO
     depends_on:
       postgres:
@@ -230,7 +254,12 @@ services:
       rabbitmq:
         condition: service_healthy
       core:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A config inspect ping --timeout=5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   celery-beat:
     build:
@@ -241,9 +270,9 @@ services:
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
       DJANGO_DEBUG: ${DJANGO_DEBUG}
       DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
-      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND}
+      AUTH_SMS_BACKEND: ${AUTH_SMS_BACKEND:?Set AUTH_SMS_BACKEND}
       SOFTLINK_SMS_API_URL: ${SOFTLINK_SMS_API_URL:-https://api.softlinksms.co.ke/api/v1/sms}
-      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY}
+      SOFTLINK_SMS_API_KEY: ${SOFTLINK_SMS_API_KEY:?Set SOFTLINK_SMS_API_KEY}
       SOFTLINK_SMS_TRAFFIC_CLASS: ${SOFTLINK_SMS_TRAFFIC_CLASS:-promotional}
       SOFTLINK_SMS_TIMEOUT_SECONDS: ${SOFTLINK_SMS_TIMEOUT_SECONDS:-10}
       POSTGRES_DB: ${POSTGRES_DB}
@@ -251,13 +280,25 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672//
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}
     command: celery -A config beat --loglevel=INFO
     depends_on:
       core:
-        condition: service_started
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from pathlib import Path; cmd=Path('/proc/1/cmdline').read_bytes(); assert b'celery' in cmd and b'beat' in cmd",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   website:
     build:

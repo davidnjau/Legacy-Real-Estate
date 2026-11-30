@@ -3108,9 +3108,11 @@ class InvoiceWaiverRequest(models.Model):
 class BillingNotification(models.Model):
     TYPE_CARETAKER_READINGS = "caretaker_readings"
     TYPE_AGENT_DRAFTS = "agent_drafts"
+    TYPE_INVOICES_PUBLISHED = "invoices_published"
     TYPE_CHOICES = (
         (TYPE_CARETAKER_READINGS, "Caretaker water readings"),
         (TYPE_AGENT_DRAFTS, "Property officer invoice drafts"),
+        (TYPE_INVOICES_PUBLISHED, "Published invoices"),
     )
 
     property = models.ForeignKey(Property, on_delete=models.PROTECT, related_name="billing_notifications")
@@ -4850,6 +4852,7 @@ class SMSDelivery(models.Model):
     )
 
     template_name = models.CharField(max_length=100)
+    idempotency_key = models.CharField(max_length=64, unique=True, blank=True, null=True)
     recipient_encrypted = models.BinaryField()
     message_encrypted = models.BinaryField()
     status = models.CharField(

@@ -2,7 +2,9 @@
 'use client';
 import { useState } from 'react';
 import Link from 'next/link';
-import { Building2, Mail, ArrowRight, CheckCircle } from 'lucide-react';
+import { Mail, ArrowRight, CheckCircle } from 'lucide-react';
+import { AuthPageFrame } from '../../components/auth/AuthPageFrame';
+import { AgencyMark } from '../../components/brand/AgencyBrand';
 
 export default function ForgotPasswordPage() {
   const [isLoading, setIsLoading] = useState(false);
@@ -37,10 +39,11 @@ export default function ForgotPasswordPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 py-12">
+    <AuthPageFrame>
+    <div className="min-h-screen bg-transparent flex items-center justify-center p-4 pb-12 pt-24">
       <div className="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
-        <div className="bg-slate-900 p-8 text-center">
-          <Building2 className="w-12 h-12 text-emerald-400 mx-auto mb-4" />
+        <div className="bg-[#123b2c] p-8 text-center">
+          <span className="mx-auto mb-4 inline-flex"><AgencyMark /></span>
           <h1 className="text-2xl font-bold text-white tracking-tight">Reset Password</h1>
           <p className="text-slate-400 mt-2 text-sm">Enter your email address and we'll send you a link to reset your password.</p>
         </div>
@@ -55,7 +58,7 @@ export default function ForgotPasswordPage() {
               <p className="text-slate-600 mb-6">
                 We've sent a password reset link to your email address. Please follow the link to create a new password.
               </p>
-              <Link href="/login" className="inline-flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-bold py-2 px-4 rounded-lg transition-colors">
+              <Link href="/login" className="inline-flex items-center gap-2 bg-[#123b2c] hover:bg-[#0e3024] text-white font-bold py-2 px-4 rounded-lg transition-colors">
                 Back to Login
                 <ArrowRight size={18} />
               </Link>
@@ -87,7 +90,7 @@ export default function ForgotPasswordPage() {
               <button
                 type="submit"
                 disabled={isLoading}
-                className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 px-4 rounded-lg transition-colors disabled:opacity-70"
+                className="w-full flex items-center justify-center gap-2 bg-[#123b2c] hover:bg-[#0e3024] text-white font-bold py-3 px-4 rounded-lg transition-colors disabled:opacity-70"
               >
                 {isLoading ? 'Sending Reset Link...' : 'Send Reset Link'}
                 {!isLoading && <ArrowRight size={18} />}
@@ -106,5 +109,6 @@ export default function ForgotPasswordPage() {
         </div>
       </div>
     </div>
+    </AuthPageFrame>
   );
 }

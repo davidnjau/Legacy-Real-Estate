@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ArrowRight, Building2 } from 'lucide-react';
 import { getDjangoWorkspaceOptions } from '../../lib/django-routing';
+import { AgencyBrand } from '../../components/brand/AgencyBrand';
 
 type Account = {
   name: string;
@@ -68,14 +69,9 @@ export default function WorkspaceSelectionPage() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-[#f4f7f5] px-4 py-10 text-slate-900">
       <section className="w-full max-w-2xl rounded-3xl border border-slate-200 bg-white p-6 shadow-sm sm:p-9">
-        <div className="flex items-center gap-3">
-          <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[#123b2c] text-emerald-200">
-            <Building2 size={22} />
-          </span>
-          <div>
-            <p className="text-xs font-bold uppercase tracking-[0.18em] text-emerald-800">Legacy Real Estate</p>
-            <h1 className="mt-1 text-2xl font-bold">Choose a workspace</h1>
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <AgencyBrand />
+          <h1 className="text-2xl font-bold">Choose a workspace</h1>
         </div>
         <p className="mt-4 text-sm text-slate-600">
           {account ? `${account.name}, choose which part of your account to open.` : 'Loading your account…'}

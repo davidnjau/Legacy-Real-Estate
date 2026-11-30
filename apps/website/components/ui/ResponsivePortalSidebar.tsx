@@ -2,7 +2,8 @@
 
 import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Menu, X } from 'lucide-react';
+import { X } from 'lucide-react';
+import { usePortalNavigation } from './PortalNavigation';
 
 type ResponsivePortalSidebarProps = {
   children: ReactNode;
@@ -18,43 +19,51 @@ export function ResponsivePortalSidebar({
   label,
   className = '',
   desktopWidthClass = 'md:w-64',
-  fillDesktopHeight = false,
   surface = 'dark',
 }: ResponsivePortalSidebarProps) {
   const pathname = usePathname();
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const { open, closeSidebar } = usePortalNavigation();
   const panelRef = useRef<HTMLElement>(null);
-  const panelId = `portal-nav-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   const isLightSurface = surface === 'light';
-  // On desktop the sidebar fills the full height of the portal layout row,
-  // stays fixed in place without shrinking, and scrolls internally if links exceed the viewport.
-  void fillDesktopHeight;
-  const desktopHeightClass = 'md:h-full md:min-h-full';
+  const [isDesktop, setIsDesktop] = useState(false);
+  const isDrawerOpen = open && !isDesktop;
 
   useEffect(() => {
-    setOpen(false);
-  }, [pathname]);
+    const desktopQuery = window.matchMedia('(min-width: 1024px)');
+    const updateViewport = () => setIsDesktop(desktopQuery.matches);
+    updateViewport();
+    desktopQuery.addEventListener('change', updateViewport);
+    return () => desktopQuery.removeEventListener('change', updateViewport);
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
+    closeSidebar(false);
+  }, [pathname, closeSidebar]);
+
+  useEffect(() => {
+    if (isDesktop && open) closeSidebar(false);
+  }, [isDesktop, open, closeSidebar]);
+
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (panel) panel.inert = !isDesktop && !open;
+    if (!isDrawerOpen) return;
 
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    panelRef.current
+    panel
       ?.querySelector<HTMLElement>('button:not([disabled]), a[href], input:not([disabled])')
       ?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setOpen(false);
-        triggerRef.current?.focus();
+        closeSidebar();
         return;
       }
 
-      if (event.key !== 'Tab' || !panelRef.current) return;
+      if (event.key !== 'Tab' || !panel) return;
       const focusable = Array.from(
-        panelRef.current.querySelectorAll<HTMLElement>(
+        panel.querySelectorAll<HTMLElement>(
           'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
         ),
       );
@@ -71,73 +80,46 @@ export function ResponsivePortalSidebar({
       }
     };
 
-    const desktopQuery = window.matchMedia('(min-width: 768px)');
-    const closeOnDesktop = (event: MediaQueryListEvent) => {
-      if (event.matches) setOpen(false);
-    };
     document.addEventListener('keydown', handleKeyDown);
-    desktopQuery.addEventListener('change', closeOnDesktop);
-
     return () => {
       document.body.style.overflow = previousOverflow;
       document.removeEventListener('keydown', handleKeyDown);
-      desktopQuery.removeEventListener('change', closeOnDesktop);
     };
-  }, [open]);
+  }, [isDrawerOpen, isDesktop, open, closeSidebar]);
 
   return (
-    <div className="shrink-0 md:contents">
-      <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 md:hidden">
-        <button
-          ref={triggerRef}
-          type="button"
-          aria-controls={panelId}
-          aria-expanded={open}
-          aria-label={`Open ${label}`}
-          onClick={() => setOpen(true)}
-          className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-800 shadow-sm transition hover:bg-slate-50 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-        >
-          <Menu size={18} aria-hidden="true" />
-          <span>Menu</span>
-        </button>
-        <span className="truncate pl-3 text-xs font-semibold text-slate-500">{label}</span>
-      </div>
-
-      {open && (
+    <>
+      {isDrawerOpen && (
         <button
           type="button"
           aria-label={`Close ${label}`}
-          onClick={() => setOpen(false)}
-          className="fixed inset-0 z-40 bg-slate-950/50 backdrop-blur-[2px] transition-opacity duration-200 md:hidden"
+          onClick={() => closeSidebar()}
+          className="fixed inset-0 z-50 bg-slate-950/35 backdrop-blur-[2px] transition-opacity duration-300 motion-reduce:transition-none"
         />
       )}
-
       <aside
         ref={panelRef}
-        id={panelId}
+        id="portal-navigation"
         aria-label={label}
-        role={open ? 'dialog' : undefined}
-        aria-modal={open ? true : undefined}
-        className={`fixed inset-y-0 left-0 z-50 flex h-dvh w-[min(20rem,88vw)] flex-col overflow-y-auto overscroll-contain shadow-2xl transition-transform duration-300 ease-out motion-reduce:transition-none md:static md:z-auto md:flex md:shrink-0 md:translate-x-0 md:flex-col md:overflow-y-auto md:overscroll-contain md:shadow-none ${desktopHeightClass} ${desktopWidthClass} ${open ? 'translate-x-0' : '-translate-x-full'} ${className}`}
+        aria-hidden={!isDesktop && !open}
+        role={isDrawerOpen ? 'dialog' : undefined}
+        aria-modal={isDrawerOpen ? true : undefined}
+        data-portal-surface={surface}
+        className={`portal-sidebar-glass fixed inset-y-0 left-0 z-[60] flex h-dvh w-[min(20rem,88vw)] shrink-0 flex-col overflow-y-auto overscroll-contain shadow-2xl transition-transform duration-300 ease-out motion-reduce:transition-none lg:static lg:inset-auto lg:z-auto lg:h-full lg:min-h-full lg:translate-x-0 lg:shadow-none lg:transition-none ${desktopWidthClass} ${isDrawerOpen ? 'translate-x-0' : '-translate-x-full'} ${className} ${isLightSurface ? 'text-[#172820]' : 'text-white'}`}
       >
         <div
-          className={`flex min-h-14 items-center justify-between border-b px-4 md:hidden ${
-            isLightSurface
-              ? 'border-slate-200 text-slate-800'
-              : 'border-white/10 text-white'
+          className={`flex min-h-14 shrink-0 items-center justify-between border-b px-4 lg:hidden ${
+            isLightSurface ? 'border-slate-200/80 text-slate-800' : 'border-white/10 text-white'
           }`}
         >
           <span className="text-sm font-semibold">Navigation</span>
           <button
             type="button"
             aria-label={`Close ${label}`}
-            onClick={() => {
-              setOpen(false);
-              triggerRef.current?.focus();
-            }}
+            onClick={() => closeSidebar()}
             className={`grid h-11 w-11 place-items-center rounded-xl transition focus-visible:outline-none focus-visible:ring-2 ${
               isLightSurface
-                ? 'hover:bg-slate-100 focus-visible:ring-emerald-500'
+                ? 'hover:bg-slate-100/70 focus-visible:ring-emerald-500'
                 : 'hover:bg-white/10 focus-visible:ring-emerald-400'
             }`}
           >
@@ -146,6 +128,6 @@ export function ResponsivePortalSidebar({
         </div>
         {children}
       </aside>
-    </div>
+    </>
   );
 }

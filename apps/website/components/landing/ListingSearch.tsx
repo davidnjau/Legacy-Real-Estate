@@ -25,6 +25,7 @@ const money = new Intl.NumberFormat('en-KE', {
 export default function ListingSearch() {
   const [query, setQuery] = useState('');
   const [listings, setListings] = useState<Listing[]>([]);
+  const [branchOptions, setBranchOptions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -42,7 +43,14 @@ export default function ListingSearch() {
         }
         const result = await response.json() as { error?: string; listings?: Listing[] };
         if (!response.ok) throw new Error(result.error || 'Unable to load current listings.');
-        setListings(Array.isArray(result.listings) ? result.listings : []);
+        const nextListings = Array.isArray(result.listings) ? result.listings : [];
+        setListings(nextListings);
+        if (!query) {
+          setBranchOptions(
+            [...new Set(nextListings.map((listing) => listing.branch).filter(Boolean))]
+              .sort((first, second) => first.localeCompare(second)),
+          );
+        }
       })
       .catch((cause: unknown) => {
         if (!controller.signal.aborted) {
@@ -72,14 +80,15 @@ export default function ListingSearch() {
         <div className="max-w-2xl">
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-emerald-800">Find your next home</p>
           <h2 className="mt-3 text-3xl font-semibold tracking-tight sm:text-4xl">Homes currently open for you.</h2>
-          <p className="mt-3 text-sm leading-6 text-slate-600">Search verified available units managed by Legacy Real Estate.</p>
+          <p className="mt-3 text-sm leading-6 text-slate-600">Search available homes managed by Legacy Agency.</p>
         </div>
 
         <form onSubmit={search} className="mt-7 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-[1fr_1.2fr_1fr_0.8fr_0.8fr_auto] lg:items-end lg:p-5">
           <label className="text-xs font-semibold text-slate-600">
             Branch
             <select name="branch" defaultValue="" className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-normal text-slate-800">
-              <option value="">All branches</option><option>Nairobi</option><option>Nakuru</option>
+              <option value="">All branches</option>
+              {branchOptions.map((branch) => <option key={branch} value={branch}>{branch}</option>)}
             </select>
           </label>
           <label className="text-xs font-semibold text-slate-600">

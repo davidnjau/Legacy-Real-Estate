@@ -1673,7 +1673,7 @@ class UserAccessTests(TestCase):
         )
 
     @patch("users.views.queue_template_sms")
-    def test_property_officer_invites_and_activates_landlord(self, queue_sms):
+    def test_property_officer_onboards_landlord_for_phone_otp_sign_in(self, queue_sms):
         officer = self.create_user(email="landlord-onboarding-officer@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=officer.profile,
@@ -1710,57 +1710,46 @@ class UserAccessTests(TestCase):
         self.assertEqual(landlord.payout_details["method"], "bank_eft")
         self.assertTrue(landlord.payout_details["verified"])
         user = self.user_model.objects.get(email="new-landlord@example.com")
-        self.assertFalse(user.is_active)
+        self.assertTrue(user.is_active)
         self.assertFalse(user.has_usable_password())
-        self.assertFalse(user.groups.filter(name=LANDLORD_PORTAL_ROLE).exists())
+        self.assertTrue(user.groups.filter(name=LANDLORD_PORTAL_ROLE).exists())
         challenge = LandlordActivationChallenge.objects.get(landlord=landlord)
-        self.assertEqual(queue_sms.call_args.args[1], "landlord_activation")
-        code = queue_sms.call_args.args[2]["code"]
+        self.assertEqual(queue_sms.call_args.args[1], "landlord_welcome")
         challenge_id = challenge.pk
         self.assertEqual(str(challenge.pk), str(challenge_id))
-        self.assertNotEqual(challenge.code_hash, code)
         self.assertEqual(
-            queue_sms.call_args.args[2]["activation_url"],
-            f"{settings.PUBLIC_SITE_URL.rstrip('/')}/activate",
+            queue_sms.call_args.args[2]["login_url"],
+            f"{settings.PUBLIC_SITE_URL.rstrip('/')}/login?mode=phone-otp",
         )
-        activation_context = self.client.get(
-            "/api/v1/auth/landlord/activate/context",
-            {"challenge_id": challenge.pk},
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": landlord.phone},
+            content_type="application/json",
         )
-        self.assertEqual(activation_context.status_code, 200)
-        self.assertFalse(activation_context.json()["existing_account"])
-        wrong_code = f"{(int(code) + 1) % 1_000_000:06d}"
+        self.assertEqual(requested.status_code, 202)
+        code = queue_sms.call_args.args[2]["code"]
         invalid = self.client.post(
-            "/api/v1/auth/landlord/activate/verify",
-            data={"phone": landlord.phone, "code": wrong_code},
-            content_type="application/json",
-        )
-        self.assertEqual(invalid.status_code, 400)
-        challenge.refresh_from_db()
-        self.assertEqual(challenge.attempts, 1)
-        verified = self.client.post(
-            "/api/v1/auth/landlord/activate/verify",
-            data={"phone": landlord.phone, "code": code},
-            content_type="application/json",
-        )
-        self.assertEqual(verified.status_code, 200, verified.content)
-        self.assertEqual(verified.json()["account_type"], "landlord")
-        self.assertEqual(verified.json()["full_name"], landlord.name)
-
-        activated = self.client.post(
-            "/api/v1/auth/landlord/activate",
+            "/api/v1/auth/phone-otp/verify",
             data={
-                "phone": landlord.phone,
+                "challenge_id": requested.json()["challenge_id"],
+                "code": "000000" if code != "000000" else "000001",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(invalid.status_code, 401)
+        verified = self.client.post(
+            "/api/v1/auth/phone-otp/verify",
+            data={
+                "challenge_id": requested.json()["challenge_id"],
                 "code": code,
             },
             content_type="application/json",
         )
-        self.assertEqual(activated.status_code, 200)
+        self.assertEqual(verified.status_code, 200, verified.content)
         user.refresh_from_db()
         self.assertTrue(user.is_active)
         self.assertFalse(user.has_usable_password())
         self.assertTrue(user.groups.filter(name=LANDLORD_PORTAL_ROLE).exists())
-        self.assertFalse(LandlordActivationChallenge.objects.filter(landlord=landlord).exists())
         self.assertEqual(
             self.client.get("/api/v1/auth/me").json()["user"]["id"],
             user.pk,
@@ -1768,6 +1757,9 @@ class UserAccessTests(TestCase):
         self.assertEqual(self.client.session["auth_scope"], "residential")
         self.assertGreaterEqual(self.client.session.get_expiry_age(), 43190)
         self.assertLessEqual(self.client.session.get_expiry_age(), 43200)
+        self.assertTrue(
+            LandlordActivationChallenge.objects.filter(landlord=landlord).exists()
+        )
 
     @patch("users.views.queue_template_sms")
     def test_property_officer_links_existing_account_to_landlord_without_reactivation(
@@ -1834,33 +1826,29 @@ class UserAccessTests(TestCase):
         self.assertTrue(invited.json()["activation_sms_queued"])
         self.assertTrue(invited.json()["existing_account_link"])
         landlord = Landlord.objects.get(id_or_registration_number="LANDLORD-LINK-1")
-        self.assertIsNone(landlord.portal_user_id)
+        self.assertEqual(landlord.portal_user_id, account.pk)
         challenge = LandlordActivationChallenge.objects.get(landlord=landlord)
-        self.assertEqual(challenge.existing_user_id, account.pk)
-        code = queue_sms.call_args.args[2]["code"]
-        identity_required = self.client.post(
-            "/api/v1/auth/landlord/activate",
-            data={"phone": landlord.phone, "code": code},
+        self.assertIsNone(challenge.existing_user_id)
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": landlord.phone},
             content_type="application/json",
         )
-        self.assertEqual(identity_required.status_code, 200)
-        self.assertTrue(identity_required.json()["identity_confirmation_required"])
-        challenge.refresh_from_db()
-        self.assertEqual(challenge.attempts, 0)
+        self.assertEqual(requested.status_code, 202)
+        code = queue_sms.call_args.args[2]["code"]
         linked = self.client.post(
-            "/api/v1/auth/landlord/activate",
+            "/api/v1/auth/phone-otp/verify",
             data={
-                "challenge_id": str(challenge.pk),
+                "challenge_id": requested.json()["challenge_id"],
                 "code": code,
-                "id_or_registration_number": "LANDLORD-LINK-1",
             },
             content_type="application/json",
         )
         self.assertEqual(linked.status_code, 200, linked.content)
         landlord = Landlord.objects.get(id_or_registration_number="LANDLORD-LINK-1")
         self.assertEqual(landlord.portal_user_id, account.pk)
-        self.assertFalse(LandlordActivationChallenge.objects.filter(landlord=landlord).exists())
-        queue_sms.assert_called_once()
+        self.assertTrue(LandlordActivationChallenge.objects.filter(landlord=landlord).exists())
+        self.assertEqual(queue_sms.call_count, 2)
         account.refresh_from_db()
         landlord.refresh_from_db()
         self.assertEqual(landlord.portal_user_id, account.pk)
@@ -3054,10 +3042,12 @@ class UserAccessTests(TestCase):
         self.assertFalse(Tenancy.objects.filter(unit=unit).exists())
 
     @override_settings(PUBLIC_SITE_URL="https://legacy.example/")
+    @patch("users.views.queue_template_sms")
     @patch("users.legacy_imports.queue_template_sms")
-    def test_property_scoped_import_provisions_unique_passwordless_sms_activations(
+    def test_property_scoped_import_provisions_active_tenant_phone_accounts(
         self,
         import_queue_sms,
+        login_queue_sms,
     ):
         manager = self.create_user(email="tenant-import-manager@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
@@ -3178,65 +3168,42 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(len(tenants), 2)
         self.assertEqual(len({tenant.portal_user_id for tenant in tenants}), 2)
-        self.assertTrue(all(not tenant.portal_user.is_active for tenant in tenants))
+        self.assertTrue(all(tenant.portal_user.is_active for tenant in tenants))
+        self.assertTrue(all(not tenant.is_provisional for tenant in tenants))
         self.assertTrue(all(not tenant.portal_user.has_usable_password() for tenant in tenants))
         self.assertTrue(all(
             tenant.portal_user.groups.filter(name=TENANT_PORTAL_ROLE).exists()
             for tenant in tenants
         ))
 
-        issued = {}
         for call in import_queue_sms.call_args_list:
-            phone = call.args[0]
-            activation_code = call.args[2]["code"]
-            tenant = Tenant.objects.get(phone=phone)
-            challenge = TenantActivationChallenge.objects.get(
-                tenant=tenant,
+            self.assertEqual(call.args[1], "tenant_welcome")
+            self.assertEqual(
+                call.args[2]["login_url"],
+                "https://legacy.example/login?mode=phone-otp",
             )
-            self.assertIsNone(challenge.email_sent_at)
-            self.assertTrue(challenge.phone_verification_required)
-            self.assertGreaterEqual(
-                challenge.expires_at,
-                timezone.now() + timedelta(hours=71, minutes=59),
-            )
-            self.assertNotEqual(challenge.code_hash, activation_code)
-            issued[tenant.email] = (activation_code, challenge.unit.code, phone, tenant.national_id_or_passport)
-        self.assertEqual(len({item[0] for item in issued.values()}), 2)
-        queued_contexts = [call.args[2] for call in import_queue_sms.call_args_list]
+            self.assertNotIn("code", call.args[2])
         self.assertEqual(
-            {context["code"] for context in queued_contexts},
-            {item[0] for item in issued.values()},
-        )
-        self.assertEqual(
-            {context["activation_url"] for context in queued_contexts},
-            {"https://legacy.example/activate"},
+            {call.args[0] for call in import_queue_sms.call_args_list},
+            {tenant.phone for tenant in tenants},
         )
 
-        code, unit_code, phone, identity = issued["tenant.one@example.com"]
-        mismatched = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={
-                "phone": phone,
-                "code": issued["tenant.two@example.com"][0],
-                "unit_code": unit_code,
-                "national_id_or_passport": identity,
-            },
+        tenant = next(row for row in tenants if row.email == "tenant.one@example.com")
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": tenant.phone},
             content_type="application/json",
         )
-        self.assertEqual(mismatched.status_code, 400, mismatched.content)
-        activated = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={
-                "phone": phone,
-                "code": code,
-                "unit_code": unit_code,
-                "national_id_or_passport": identity,
-            },
+        self.assertEqual(requested.status_code, 202)
+        code = login_queue_sms.call_args.args[2]["code"]
+        signed_in = self.client.post(
+            "/api/v1/auth/phone-otp/verify",
+            data={"challenge_id": requested.json()["challenge_id"], "code": code},
             content_type="application/json",
         )
-        self.assertEqual(activated.status_code, 200, activated.content)
-        activated_tenant = Tenant.objects.get(email="tenant.one@example.com")
-        self.assertFalse(activated_tenant.portal_user.has_usable_password())
+        self.assertEqual(signed_in.status_code, 200, signed_in.content)
+        activated_tenant = Tenant.objects.get(email=tenant.email)
+        self.assertTrue(activated_tenant.portal_user.is_active)
         self.assertEqual(
             self.client.get("/api/v1/auth/me").json()["user"]["id"],
             activated_tenant.portal_user_id,
@@ -3247,7 +3214,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(self.client.get("/api/v1/tenant/profile").status_code, 200)
         self.assertEqual(
             self.client.get("/api/v1/tenant/unit-status").json()["unitCode"],
-            unit_code,
+            Tenancy.objects.get(tenant=activated_tenant).unit.code,
         )
 
     @patch("users.legacy_imports.queue_template_sms")
@@ -3301,13 +3268,14 @@ class UserAccessTests(TestCase):
         tenant = Tenant.objects.get(branch=self.nairobi, name="No Email Tenant")
         self.assertEqual(tenant.email, "")
         self.assertEqual(queue_sms.call_count, 1)
-        self.assertEqual(
-            TenantActivationChallenge.objects.get(tenant=tenant).phone_verification_required,
-            True,
-        )
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertFalse(tenant.is_provisional)
+        self.assertTrue(tenant.portal_user.has_usable_password() is False)
+        self.assertEqual(queue_sms.call_args.args[1], "tenant_welcome")
+        self.assertNotIn("code", queue_sms.call_args.args[2])
 
     @patch("users.legacy_imports.queue_template_sms")
-    def test_property_scoped_import_reports_and_retries_activation_sms_failure(self, queue_sms):
+    def test_property_scoped_import_reports_welcome_sms_failure_without_deactivating_account(self, queue_sms):
         manager = self.create_user(email="tenant-import-retry@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=manager.profile,
@@ -3362,9 +3330,8 @@ class UserAccessTests(TestCase):
         self.assertEqual(first.json()["activation"]["sms_queued"], 0)
         self.assertEqual(len(first.json()["activation"]["failed"]), 1)
         tenant = Tenant.objects.get(email="retry.tenant@example.com")
-        self.assertFalse(tenant.portal_user.is_active)
-        first_challenge = TenantActivationChallenge.objects.get(tenant=tenant)
-        self.assertEqual(first_challenge.email_delivery_error, "RuntimeError")
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertFalse(tenant.is_provisional)
 
         second = self.client.post(
             "/api/v1/property-officer/imports",
@@ -3376,16 +3343,8 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(second.status_code, 200, second.content)
         self.assertEqual(second.json()["activation"]["sent"], 0)
-        self.assertEqual(second.json()["activation"]["sms_queued"], 1)
-        first_challenge.refresh_from_db()
-        self.assertIsNotNone(first_challenge.used_at)
-        self.assertEqual(
-            TenantActivationChallenge.objects.filter(
-                tenant=tenant,
-                used_at__isnull=True,
-            ).count(),
-            1,
-        )
+        self.assertEqual(second.json()["activation"]["sms_queued"], 0)
+        self.assertTrue(tenant.portal_user.is_active)
 
     def test_property_officer_import_rejects_invalid_batch_without_partial_writes(self):
         officer = self.create_user(email="legacy-import-invalid@example.com")
@@ -3485,8 +3444,10 @@ class UserAccessTests(TestCase):
         unit = Unit.objects.get(property=prop, code="LH-01")
         tenant = Tenant.objects.get(phone="254712345679")
         tenancy = Tenancy.objects.get(unit=unit, tenant=tenant)
-        self.assertTrue(tenant.is_provisional)
-        self.assertFalse(tenant.portal_user_id)
+        self.assertFalse(tenant.is_provisional)
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertFalse(tenant.portal_user.has_usable_password())
+        self.assertIsNotNone(tenant.portal_user_id)
         self.assertTrue(unit.is_migrated)
         self.assertEqual(UnitCharge.objects.filter(unit=unit).count(), 2)
         invoice = Invoice.objects.get(number="LEGACY-OPEN-1")
@@ -4094,7 +4055,7 @@ class UserAccessTests(TestCase):
         self.assertEqual(response.status_code, 403)
 
     @patch("users.views.queue_template_sms")
-    def test_property_officer_can_invite_existing_landlord_and_resend_activation(self, queue_sms):
+    def test_property_officer_can_resend_landlord_welcome_sms(self, queue_sms):
         officer = self.create_user(email="landlord-existing-officer@example.com")
         membership, _ = AgencyMembership.objects.get_or_create(
             profile=officer.profile,
@@ -4117,7 +4078,7 @@ class UserAccessTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(invited.status_code, 201, invited.content)
-        self.assertEqual(invited.json()["landlord"]["account_status"], "pending_activation")
+        self.assertEqual(invited.json()["landlord"]["account_status"], "active")
         self.assertNotIn("code", invited.json())
 
         resent = self.client.post(
@@ -4174,7 +4135,8 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(failed_invite.status_code, 503)
         landlord = Landlord.objects.get(id_or_registration_number="LANDLORD-EMAIL-RETRY-1")
-        self.assertEqual(landlord.portal_user.is_active, False)
+        self.assertTrue(landlord.portal_user.is_active)
+        self.assertFalse(landlord.portal_user.has_usable_password())
         self.assertFalse(LandlordActivationChallenge.objects.filter(landlord=landlord).exists())
 
         retried = self.client.post(
@@ -8152,6 +8114,20 @@ class UserAccessTests(TestCase):
         )
         officer_membership.roles.add(Group.objects.get(name="Property Officer / Agent"))
         officer_membership.branches.add(self.nairobi)
+        publication_staff = [
+            (SUPER_ADMIN_ROLE, "scheduled-billing-director@example.com", "254712341101"),
+            ("Branch Manager", "scheduled-billing-manager@example.com", "254712341102"),
+            ("Accountant", "scheduled-billing-accountant@example.com", "254712341103"),
+        ]
+        for role, email, phone in publication_staff:
+            user = self.create_user(email=email, phone=phone)
+            membership, _ = AgencyMembership.objects.get_or_create(
+                profile=user.profile,
+                agency=self.nairobi.agency,
+            )
+            membership.roles.add(Group.objects.get(name=role))
+            if role != SUPER_ADMIN_ROLE:
+                membership.branches.add(self.nairobi)
         property_obj = Property.objects.create(
             branch=self.nairobi,
             name="Billing Cycle Property",
@@ -8214,6 +8190,14 @@ class UserAccessTests(TestCase):
             ).exists()
         )
         self.assertTrue(SMSDelivery.objects.filter(template_name="agent_billing_drafts").exists())
+        self.assertFalse(
+            SMSDelivery.objects.filter(
+                template_name__in=(
+                    "tenant_invoice_published",
+                    "staff_invoices_published",
+                )
+            ).exists()
+        )
         InvoiceWaiverRequest.objects.create(
             invoice=invoice,
             amount=Decimal("100.00"),
@@ -8231,9 +8215,53 @@ class UserAccessTests(TestCase):
             return_value=release_time,
         ):
             call_command("run_billing_cycle", stdout=output)
+            call_command("run_billing_cycle", stdout=output)
         invoice.refresh_from_db()
         self.assertEqual(invoice.status, Invoice.STATUS_ISSUED)
         self.assertEqual(invoice.issued_at, release_time)
+        published_notifications = BillingNotification.objects.filter(
+            property=property_obj,
+            period_start=date(2026, 8, 1),
+            notification_type=BillingNotification.TYPE_INVOICES_PUBLISHED,
+        )
+        self.assertSetEqual(
+            set(published_notifications.values_list("recipient__email", flat=True)),
+            {
+                "scheduled-billing-officer@example.com",
+                "scheduled-billing-director@example.com",
+                "scheduled-billing-manager@example.com",
+                "scheduled-billing-accountant@example.com",
+            },
+        )
+        publication_deliveries = list(
+            SMSDelivery.objects.filter(
+                template_name__in=(
+                    "tenant_invoice_published",
+                    "staff_invoices_published",
+                )
+            )
+        )
+        self.assertEqual(len(publication_deliveries), 5)
+        from users.sms import _fernet
+
+        messages = {
+            delivery.template_name: _fernet()
+            .decrypt(bytes(delivery.message_encrypted))
+            .decode("utf-8")
+            for delivery in publication_deliveries
+            if delivery.template_name == "tenant_invoice_published"
+        }
+        self.assertEqual(len(messages), 1)
+        tenant_message = next(iter(messages.values()))
+        self.assertIn("M-Pesa STK Push", tenant_message)
+        self.assertIn("WhatsApp", tenant_message)
+        staff_messages = [
+            _fernet().decrypt(bytes(delivery.message_encrypted)).decode("utf-8")
+            for delivery in publication_deliveries
+            if delivery.template_name == "staff_invoices_published"
+        ]
+        self.assertEqual(len(staff_messages), 4)
+        self.assertTrue(all("review them in your staff portal" in message for message in staff_messages))
 
     def test_billing_cycle_notifies_metered_water_caretakers_once(self):
         staff = self.create_user(
@@ -10690,17 +10718,12 @@ class UserAccessTests(TestCase):
         unit.refresh_from_db()
         self.assertEqual(unit.status, Unit.STATUS_BOOKED)
         self.assertEqual(queue_sms.call_count, 1)
-        activation_code = queue_sms.call_args.args[2]["code"]
-        completed = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={
-                "code": activation_code,
-                "phone": tenant.phone,
-                "national_id_or_passport": tenant.national_id_or_passport,
-            },
-            content_type="application/json",
-        )
-        self.assertEqual(completed.status_code, 200, completed.content)
+        self.assertEqual(queue_sms.call_args.args[1], "tenant_welcome")
+        self.assertNotIn("code", queue_sms.call_args.args[2])
+        tenant.refresh_from_db()
+        self.assertFalse(tenant.is_provisional)
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertFalse(tenant.portal_user.has_usable_password())
         self.assertTrue(
             TenantActivationChallenge.objects.get(tenant=tenant).phone_verification_required
         )
@@ -10729,7 +10752,7 @@ class UserAccessTests(TestCase):
         )
 
     @patch("users.views.queue_template_sms")
-    def test_tenant_activation_is_sms_only_single_use_and_creates_passwordless_user(
+    def test_tenant_onboarding_creates_active_account_for_phone_otp_sign_in(
         self, queue_sms
     ):
         user = self.create_user(phone="254712345680")
@@ -10769,44 +10792,28 @@ class UserAccessTests(TestCase):
         )
         self.assertEqual(issued.status_code, 201)
         self.assertTrue(issued.json()["activation_sms_queued"])
-        activation_code = queue_sms.call_args.args[2]["code"]
-        challenge = TenantActivationChallenge.objects.get(tenant=tenant)
-        self.assertNotEqual(challenge.code_hash, activation_code)
-
-        Group.objects.filter(name=TENANT_PORTAL_ROLE).delete()
-        mismatch = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={
-                "code": activation_code,
-                "phone": tenant.phone,
-                "national_id_or_passport": "WRONG-ID",
-            },
-            content_type="application/json",
-        )
-        self.assertEqual(mismatch.status_code, 403)
+        self.assertEqual(queue_sms.call_args.args[1], "tenant_welcome")
+        self.assertNotIn("code", queue_sms.call_args.args[2])
         tenant.refresh_from_db()
-        self.assertTrue(tenant.is_provisional is False)
-        self.assertIsNone(tenant.portal_user_id)
-
-        activated = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={
-                "code": activation_code,
-                "phone": tenant.phone,
-                "national_id_or_passport": tenant.national_id_or_passport,
-            },
-            content_type="application/json",
-        )
-        self.assertEqual(activated.status_code, 200)
-        tenant.refresh_from_db()
+        self.assertFalse(tenant.is_provisional)
         self.assertIsNotNone(tenant.portal_user_id)
         self.assertTrue(tenant.portal_user.is_active)
         self.assertTrue(tenant.portal_user.groups.filter(name=TENANT_PORTAL_ROLE).exists())
         self.assertFalse(tenant.portal_user.has_usable_password())
-        self.assertEqual(
-            tenant.portal_user.profile.id_or_registration_number,
-            tenant.national_id_or_passport,
+
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": tenant.phone},
+            content_type="application/json",
         )
+        self.assertEqual(requested.status_code, 202)
+        otp = queue_sms.call_args.args[2]["code"]
+        signed_in = self.client.post(
+            "/api/v1/auth/phone-otp/verify",
+            data={"challenge_id": requested.json()["challenge_id"], "code": otp},
+            content_type="application/json",
+        )
+        self.assertEqual(signed_in.status_code, 200, signed_in.content)
         self.assertEqual(
             self.client.get("/api/v1/auth/me").json()["user"]["id"],
             tenant.portal_user_id,
@@ -10814,22 +10821,9 @@ class UserAccessTests(TestCase):
         self.assertEqual(self.client.session["auth_scope"], "residential")
         self.assertGreaterEqual(self.client.session.get_expiry_age(), 43190)
         self.assertLessEqual(self.client.session.get_expiry_age(), 43200)
-        self.client.logout()
-        self.assertEqual(
-            self.client.post(
-                "/api/v1/tenant-activation/complete",
-                data={
-                    "code": activation_code,
-                    "phone": tenant.phone,
-                    "national_id_or_passport": tenant.national_id_or_passport,
-                },
-                content_type="application/json",
-            ).status_code,
-            400,
-        )
 
     @patch("users.views.queue_template_sms")
-    def test_tenant_activation_links_existing_account_only_after_kyc_match(self, queue_sms):
+    def test_tenant_onboarding_links_existing_account_for_phone_otp_sign_in(self, queue_sms):
         manager = self.create_user(email="tenant-link-manager@example.com")
         manager.groups.add(Group.objects.get(name="Property Officer / Agent"))
         manager.profile.branches.add(self.nairobi)
@@ -10867,6 +10861,7 @@ class UserAccessTests(TestCase):
         )
         account.profile.id_or_registration_number = tenant.national_id_or_passport
         account.profile.save(update_fields=["id_or_registration_number"])
+        account.profile.branches.add(self.nairobi)
         account.groups.add(Group.objects.get(name="Accountant"))
         original_password = "Long-test-passphrase-29!"
         self.client.force_login(manager)
@@ -10875,40 +10870,25 @@ class UserAccessTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(issued.status_code, 201, issued.content)
-        challenge = TenantActivationChallenge.objects.get(tenant=tenant)
-        challenge.existing_user = account
-        challenge.save(update_fields=["existing_user"])
-        code = queue_sms.call_args.args[2]["code"]
-        activation_url = "/api/v1/tenant-activation/complete"
-
-        rejected = self.client.post(
-            activation_url,
-            data={
-                "code": code,
-                "phone": tenant.phone,
-                "unit_code": unit.code,
-                "national_id_or_passport": "WRONG-TENANT-ID",
-            },
-            content_type="application/json",
-        )
-        self.assertEqual(rejected.status_code, 403)
         tenant.refresh_from_db()
-        self.assertIsNone(tenant.portal_user_id)
-
-        activated = self.client.post(
-            activation_url,
-            data={
-                "code": code,
-                "phone": tenant.phone,
-                "unit_code": unit.code,
-                "national_id_or_passport": tenant.national_id_or_passport,
-            },
-            content_type="application/json",
-        )
-        self.assertEqual(activated.status_code, 200, activated.content)
-        tenant.refresh_from_db()
-        account.refresh_from_db()
         self.assertEqual(tenant.portal_user_id, account.pk)
+        self.assertTrue(account.is_active)
+        self.assertTrue(has_role(account, TENANT_PORTAL_ROLE))
+        self.assertNotIn("code", queue_sms.call_args.args[2])
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": tenant.phone},
+            content_type="application/json",
+        )
+        self.assertEqual(requested.status_code, 202)
+        otp = queue_sms.call_args.args[2]["code"]
+        signed_in = self.client.post(
+            "/api/v1/auth/phone-otp/verify",
+            data={"challenge_id": requested.json()["challenge_id"], "code": otp},
+            content_type="application/json",
+        )
+        self.assertEqual(signed_in.status_code, 200, signed_in.content)
+        account.refresh_from_db()
         self.assertTrue(account.check_password(original_password))
         tenant_membership = AgencyMembership.objects.get(
             profile=account.profile,
@@ -10918,7 +10898,7 @@ class UserAccessTests(TestCase):
         self.assertTrue(has_role(account, "Accountant"))
 
     @patch("users.views.queue_template_sms")
-    def test_tenant_activation_code_requires_phone_and_matching_active_unit_creates_session(
+    def test_tenant_without_email_uses_phone_username_for_phone_otp_sign_in(
         self, queue_sms
     ):
         manager = self.create_user(phone="254712345682")
@@ -10943,7 +10923,7 @@ class UserAccessTests(TestCase):
             name="Code Activation Tenant",
             national_id_or_passport="ID-CODE-1",
             phone="254712345683",
-            email="code-activation@example.com",
+            email="",
         )
         tenancy = Tenancy.objects.create(
             unit=unit,
@@ -10952,42 +10932,30 @@ class UserAccessTests(TestCase):
             start_date=date(2026, 1, 1),
             due_day=5,
         )
-        self.client.post(
+        issued = self.client.post(
             f"/api/v1/tenancies/{tenancy.pk}/tenant-activation",
             content_type="application/json",
         )
-        code = queue_sms.call_args.args[2]["code"]
-        self.assertEqual(
-            self.client.post(
-                "/api/v1/tenant-activation/verify",
-                data={"phone": tenant.phone, "unit_code": "wrong-unit", "code": code},
-                content_type="application/json",
-            ).status_code,
-            400,
-        )
-        self.assertEqual(
-            self.client.post(
-                "/api/v1/tenant-activation/verify",
-                data={"phone": tenant.phone, "unit_code": "b-201", "code": code},
-                content_type="application/json",
-            ).json()["tenant_id"],
-            tenant.pk,
-        )
+        self.assertEqual(issued.status_code, 201)
+        tenant.refresh_from_db()
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertEqual(tenant.portal_user.username, tenant.phone)
+        self.assertEqual(queue_sms.call_args.args[1], "tenant_welcome")
+        self.assertNotIn("code", queue_sms.call_args.args[2])
 
-        self.client.logout()
-        completed = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={
-                "code": code,
-                "phone": tenant.phone,
-                "unit_code": unit.code,
-                "full_name": "Tenant Updated Name",
-                "national_id_or_passport": tenant.national_id_or_passport,
-            },
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": tenant.phone},
             content_type="application/json",
         )
-        self.assertEqual(completed.status_code, 200)
-        tenant.refresh_from_db()
+        self.assertEqual(requested.status_code, 202)
+        code = queue_sms.call_args.args[2]["code"]
+        signed_in = self.client.post(
+            "/api/v1/auth/phone-otp/verify",
+            data={"challenge_id": requested.json()["challenge_id"], "code": code},
+            content_type="application/json",
+        )
+        self.assertEqual(signed_in.status_code, 200, signed_in.content)
         self.assertFalse(tenant.portal_user.has_usable_password())
         self.assertEqual(
             self.client.get("/api/v1/auth/me").json()["user"]["id"],
@@ -15269,18 +15237,19 @@ class UserAccessTests(TestCase):
         with self.assertRaises(ValueError):
             render_sms_template("login_verification_code", {})
 
-    def test_tenant_activation_sms_contains_otp_without_password_instructions(self):
+    def test_tenant_welcome_sms_has_activation_instructions_without_an_otp(self):
         message = render_sms_template(
-            "tenant_activation",
+            "tenant_welcome",
             {
                 "tenant_name": "Amina",
-                "activation_url": "https://legacy.example/activate",
-                "code": "482913",
+                "login_url": "https://legacy.example/login?mode=phone-otp",
             },
         )
-        self.assertIn("welcome to Legacy Real Estate", message)
-        self.assertIn("482913", message)
-        self.assertIn("https://legacy.example/activate", message)
+        self.assertIn("account is ready", message)
+        self.assertIn("sign in", message.casefold())
+        self.assertIn("https://legacy.example/login?mode=phone-otp", message)
+        self.assertIn("+254183666549", message)
+        self.assertNotIn("482913", message)
         self.assertNotIn("password", message.casefold())
 
     def test_sms_authentication_fails_closed_without_a_production_provider(self):
@@ -15857,7 +15826,7 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         self.assertEqual(link_sms_calls[0].args[2]["property_name"], self.property.name)
         self.assertEqual(link_sms_calls[0].args[2]["unit_code"], self.unit.code)
         self.assertIn(
-            "no activation code is needed",
+            "registered phone and one-time code",
             render_sms_template(
                 "tenant_account_linked",
                 {
@@ -16047,7 +16016,9 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         tenancy = Tenancy.objects.get(tenant=tenant, unit=self.unit)
         settlement = MoveInSettlement.objects.get(unit=self.unit)
         payment = MoveInPayment.objects.get(settlement=settlement)
-        self.assertTrue(tenant.is_provisional)
+        self.assertFalse(tenant.is_provisional)
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertFalse(tenant.portal_user.has_usable_password())
         self.assertEqual(tenancy.status, Tenancy.STATUS_ACTIVE)
         self.assertEqual(settlement.status, MoveInSettlement.STATUS_PAID)
         self.assertEqual(settlement.garbage_amount, Decimal("400.00"))
@@ -16184,7 +16155,7 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
             ).exists()
         )
         self.assertFalse(
-            TenantActivationChallenge.objects.get(tenant=tenant).email_sent_at
+            TenantActivationChallenge.objects.filter(tenant=tenant).exists()
         )
         self.assertEqual(queue_sms.call_count, 2)
         self.assertEqual(
@@ -16198,17 +16169,20 @@ class PropertyOfficerTenantOnboardingTests(TestCase):
         }
         self.assertEqual(
             queued_templates,
-            {"tenant_activation", "move_in_handover_assigned"},
+            {"tenant_welcome", "move_in_handover_assigned"},
         )
         activation_sms = next(
             call for call in queue_sms.call_args_list
-            if call.args[1] == "tenant_activation"
+            if call.args[1] == "tenant_welcome"
         )
         caretaker_sms = next(
             call for call in queue_sms.call_args_list
             if call.args[1] == "move_in_handover_assigned"
         )
-        self.assertTrue(activation_sms.args[2]["activation_url"].endswith("/activate"))
+        self.assertTrue(
+            activation_sms.args[2]["login_url"].endswith("/login?mode=phone-otp")
+        )
+        self.assertNotIn("code", activation_sms.args[2])
         self.assertEqual(
             caretaker_sms.args[2]["move_in_date"],
             self.move_in_date.isoformat(),
@@ -16352,6 +16326,7 @@ class MoveInSettlementTests(TestCase):
             "tenantName": "Move-in Tenant",
             "tenantEmail": "move-in-tenant@example.com",
             "tenantPhone": "0712345678",
+            "nationalIdOrPassport": "ID-MOVE-IN-101",
             "expectedMoveInDate": timezone.localdate().isoformat(),
             "depositAmount": "2000",
             "rentAmount": "10000",
@@ -16371,6 +16346,8 @@ class MoveInSettlementTests(TestCase):
             name="Service charge",
             amount=Decimal("150.00"),
         )
+        missing_identity = self._create_reservation(nationalIdOrPassport="")
+        self.assertEqual(missing_identity.status_code, 400, missing_identity.content)
         created = self._create_reservation()
         self.assertEqual(created.status_code, 201, created.content)
         settlement = MoveInSettlement.objects.get()
@@ -16444,7 +16421,7 @@ class MoveInSettlementTests(TestCase):
         self.assertEqual(MoveInPayment.objects.filter(settlement=settlement).count(), 2)
 
     @patch("users.views.queue_template_sms")
-    def test_sms_activation_requires_identity_and_creates_passwordless_tenant_portal(self, queue_sms):
+    def test_move_in_welcome_creates_active_tenant_portal_for_phone_otp(self, queue_sms):
         created = self._create_reservation()
         settlement_id = created.json()["settlement"]["id"]
         settlement = MoveInSettlement.objects.get(pk=settlement_id)
@@ -16463,11 +16440,14 @@ class MoveInSettlementTests(TestCase):
         )
         self.assertEqual(activation.status_code, 200, activation.content)
         self.assertTrue(activation.json()["activation_sms_queued"])
-        activation_code = queue_sms.call_args.args[2]["code"]
+        self.assertEqual(queue_sms.call_args.args[1], "tenant_welcome")
+        self.assertNotIn("code", queue_sms.call_args.args[2])
         settlement = MoveInSettlement.objects.get(pk=settlement_id)
         tenant = settlement.tenant
-        self.assertTrue(tenant.is_provisional)
-        self.assertEqual(tenant.national_id_or_passport, "")
+        self.assertFalse(tenant.is_provisional)
+        self.assertTrue(tenant.portal_user.is_active)
+        self.assertFalse(tenant.portal_user.has_usable_password())
+        self.assertEqual(tenant.national_id_or_passport, "ID-MOVE-IN-101")
         tenancy = Tenancy.objects.get(unit=self.unit, tenant=tenant)
         deposit = DepositAccount.objects.get(tenancy=tenancy)
         self.assertEqual(deposit.target_amount, Decimal("2500.00"))
@@ -16475,29 +16455,26 @@ class MoveInSettlementTests(TestCase):
         self.unit.refresh_from_db()
         self.assertEqual(self.unit.status, Unit.STATUS_OCCUPIED)
 
-        missing_identity = self.client.post(
-            "/api/v1/tenant-activation/complete",
-            data={"phone": tenant.phone, "code": activation_code},
+        requested = self.client.post(
+            "/api/v1/auth/phone-otp/request",
+            data={"phone": tenant.phone},
             content_type="application/json",
         )
-        self.assertEqual(missing_identity.status_code, 400)
-        self.assertEqual(missing_identity.json()["title"], "Identity required")
-        self.client.logout()
-        completed = self.client.post(
-            "/api/v1/tenant-activation/complete",
+        self.assertEqual(requested.status_code, 202, requested.content)
+        otp = queue_sms.call_args.args[2]["code"]
+        signed_in = self.client.post(
+            "/api/v1/auth/phone-otp/verify",
             data={
-                "code": activation_code,
-                "phone": tenant.phone,
-                "national_id_or_passport": "ID-MOVE-IN-101",
+                "challenge_id": requested.json()["challenge_id"],
+                "code": otp,
             },
             content_type="application/json",
         )
-        self.assertEqual(completed.status_code, 200, completed.content)
+        self.assertEqual(signed_in.status_code, 200, signed_in.content)
         tenant.refresh_from_db()
         settlement.refresh_from_db()
         self.assertFalse(tenant.is_provisional)
         self.assertEqual(tenant.national_id_or_passport, "ID-MOVE-IN-101")
-        self.assertEqual(settlement.status, MoveInSettlement.STATUS_ACTIVE)
         self.assertEqual(
             self.client.get("/api/v1/auth/me").json()["user"]["id"],
             tenant.portal_user_id,
@@ -16592,7 +16569,8 @@ class MoveInSettlementTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(activation.status_code, 200, activation.content)
-        self.assertEqual(queue_sms.call_args.args[2]["activation_url"], "https://legacy.example/activate")
+        self.assertEqual(queue_sms.call_args.args[1], "tenant_welcome")
+        self.assertNotIn("code", queue_sms.call_args.args[2])
 
         tenancy = Tenancy.objects.get(unit=self.unit)
         effective_charges = list(
@@ -17023,22 +17001,30 @@ class WhatsAppBotTests(TestCase):
         return message
 
     @patch("users.whatsapp_bot.queue_template_sms")
-    def test_verification_links_tenant_only_after_sms_otp_and_locks_after_failures(
+    def test_verification_links_tenant_only_after_registered_phone_sms_otp(
         self, queue_sms
     ):
-        from users.models import WhatsAppContact
+        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
 
         tenant, _ = self._tenant_with_tenancy("77")
-        wa_id = "254700001177"
+        tenant.portal_user.groups.add(
+            Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)[0]
+        )
+        UserProfile.objects.create(
+            user=tenant.portal_user,
+            name=tenant.name,
+            phone=tenant.phone,
+        )
+        wa_id = tenant.phone
 
         with patch.object(whatsapp_bot, "_post_message") as post:
             whatsapp_bot.handle_inbound_message(self._message(wa_id, text="hello"))
-        self.assertIn("National ID", post.call_args.args[0]["text"]["body"])
+        self.assertIn("registered phone", post.call_args.args[0]["text"]["body"])
 
         with patch.object(whatsapp_bot, "_post_message"):
             whatsapp_bot.handle_inbound_message(
-                self._message(wa_id, text=tenant.national_id_or_passport)
+                self._message(wa_id, text=f"+{tenant.phone}")
             )
         contact = WhatsAppContact.objects.get(wa_id=wa_id)
         self.assertIsNone(contact.verified_at)
@@ -17055,89 +17041,24 @@ class WhatsAppBotTests(TestCase):
             AuditLog.objects.filter(action="whatsapp.contact_verified").exists()
         )
 
-    def test_landlord_can_activate_and_link_whatsapp_with_sms_code(self):
-        from django.contrib.auth.hashers import make_password
-        from users.models import ConversationState, LandlordActivationChallenge, UserProfile, WhatsAppContact
+    def test_landlord_whatsapp_access_is_blocked_and_portal_activation_is_explained(self):
+        from users.models import Landlord, WhatsAppContact
         from users import whatsapp_bot
 
-        identity = "WA-LANDLORD-4321"
         phone = "254700004321"
-        user = self.user_model.objects.create_user(
-            username="wa-landlord@example.com",
-            email="wa-landlord@example.com",
-            is_active=False,
-        )
-        profile = UserProfile.objects.create(
-            user=user,
-            name="WhatsApp Landlord",
-            phone=phone,
-            id_or_registration_number=identity,
-        )
-        profile.branches.add(self.branch)
-        landlord = Landlord.objects.create(
+        Landlord.objects.create(
             branch=self.branch,
             name="WhatsApp Landlord",
-            id_or_registration_number=identity,
+            id_or_registration_number="WA-LANDLORD-4321",
             phone=phone,
-            email=user.email,
-            portal_user=user,
         )
-        code = "123456"
-        challenge = LandlordActivationChallenge.objects.create(
-            landlord=landlord,
-            code_hash=make_password(code),
-            expires_at=timezone.now() + timedelta(hours=48),
-        )
-        contact = WhatsAppContact.objects.create(wa_id=phone)
-        state = ConversationState.objects.create(contact=contact)
-
         with patch.object(whatsapp_bot, "_post_message") as post:
-            whatsapp_bot.handle_inbound_message(
-                self._message(contact.wa_id, text="hello")
-            )
-            whatsapp_bot.handle_inbound_message(
-                self._message(contact.wa_id, text=identity)
-            )
-            state.refresh_from_db()
-            self.assertEqual(
-                state.state.get("landlord_activation_challenge_id"),
-                str(challenge.pk),
-            )
-            whatsapp_bot.handle_inbound_message(
-                self._message(contact.wa_id, text="654321")
-            )
-            challenge.refresh_from_db()
-            self.assertEqual(challenge.attempts, 1)
-            whatsapp_bot.handle_inbound_message(
-                self._message(contact.wa_id, text=code)
-            )
+            whatsapp_bot.handle_inbound_message(self._message(phone, text="hello"))
+            whatsapp_bot.handle_inbound_message(self._message(phone, text=phone))
 
-        user.refresh_from_db()
-        landlord.refresh_from_db()
-        contact.refresh_from_db()
-        self.assertTrue(user.is_active)
-        self.assertEqual(landlord.portal_user_id, user.pk)
-        self.assertEqual(contact.user_id, user.pk)
-        self.assertIsNotNone(contact.verified_at)
-        self.assertTrue(user.groups.filter(name=LANDLORD_PORTAL_ROLE).exists())
-        self.assertFalse(
-            LandlordActivationChallenge.objects.filter(landlord=landlord).exists()
-        )
-        self.assertIn(
-            "Landlord services",
-            str(post.call_args_list[-1].args[0]),
-        )
-
-        other = "254700009999"
-        with patch.object(whatsapp_bot, "_post_message") as post:
-            whatsapp_bot.handle_inbound_message(self._message(other, text="hi"))
-            for _ in range(5):
-                whatsapp_bot.handle_inbound_message(
-                    self._message(other, text="99999999")
-                )
-        locked = WhatsAppContact.objects.get(wa_id=other)
-        self.assertIsNotNone(locked.locked_until)
-        self.assertIn("paused", post.call_args.args[0]["text"]["body"])
+        contact = WhatsAppContact.objects.get(wa_id=phone)
+        self.assertIsNone(contact.verified_at)
+        self.assertIn("portal", post.call_args.args[0]["text"]["body"])
 
     def test_greetings_do_not_count_as_verification_attempts(self):
         from users.models import WhatsAppContact
@@ -17151,7 +17072,7 @@ class WhatsAppBotTests(TestCase):
         contact = WhatsAppContact.objects.get(wa_id=wa_id)
         self.assertEqual(contact.failed_verifications, 0)
         self.assertIsNone(contact.locked_until)
-        self.assertIn("National ID or passport", post.call_args.args[0]["text"]["body"])
+        self.assertIn("registered phone", post.call_args.args[0]["text"]["body"])
 
     def test_tenant_balance_flow_reports_outstanding_invoices(self):
         from users.models import WhatsAppContact, ConversationState
@@ -18585,7 +18506,7 @@ class WhatsAppBotTests(TestCase):
         wa_id = "254700002255"
         with patch.object(whatsapp_bot, "_post_message") as post:
             whatsapp_bot.handle_inbound_message(self._message(wa_id, text="hi"))
-            whatsapp_bot.handle_inbound_message(self._message(wa_id, text="CT-778899"))
+            whatsapp_bot.handle_inbound_message(self._message(wa_id, text=f"+{wa_id}"))
             verification_code = queue_sms.call_args.args[2]["code"]
             whatsapp_bot.handle_inbound_message(
                 self._message(wa_id, text=verification_code)
@@ -18620,18 +18541,25 @@ class WhatsAppBotTests(TestCase):
 
     @patch("users.whatsapp_bot.queue_template_sms")
     def test_whatsapp_identity_requires_otp_and_excludes_landlord_role(self, queue_sms):
-        from users.models import WhatsAppContact
+        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
 
         tenant, _ = self._tenant_with_tenancy("11")
         portal_user = tenant.portal_user
         portal_user.groups.add(Group.objects.get_or_create(name="Caretaker")[0])
+        portal_user.groups.add(Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)[0])
+        portal_user.groups.add(Group.objects.get_or_create(name=LANDLORD_PORTAL_ROLE)[0])
+        UserProfile.objects.create(
+            user=portal_user,
+            name=tenant.name,
+            phone=tenant.phone,
+        )
         Landlord.objects.create(
             branch=self.branch,
             portal_user=portal_user,
             name="Tri Role",
             id_or_registration_number="TRI-123456",
-            phone="254700003311",
+            phone=tenant.phone,
         )
         other_property = Property.objects.create(
             branch=self.branch,
@@ -18641,11 +18569,11 @@ class WhatsAppBotTests(TestCase):
         )
         other_property.caretakers.add(portal_user)
 
-        wa_id = "254700003311"
+        wa_id = tenant.phone
         with patch.object(whatsapp_bot, "_post_message") as post:
             whatsapp_bot.handle_inbound_message(self._message(wa_id, text="hi"))
             whatsapp_bot.handle_inbound_message(
-                self._message(wa_id, text=tenant.national_id_or_passport)
+                self._message(wa_id, text=wa_id)
             )
         contact = WhatsAppContact.objects.get(wa_id=wa_id)
         self.assertIsNone(contact.verified_at)
@@ -18664,18 +18592,24 @@ class WhatsAppBotTests(TestCase):
         )
 
     @patch("users.whatsapp_bot.queue_template_sms")
-    def test_verification_tolerates_separator_mixups(self, queue_sms):
-        from users.models import WhatsAppContact
+    def test_verification_normalizes_international_phone_format(self, queue_sms):
+        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
 
         tenant, _ = self._tenant_with_tenancy("44")
-        tenant.national_id_or_passport = "SP-445566"
-        tenant.save(update_fields=["national_id_or_passport", "updated_at"])
-        wa_id = "254700004411"
+        tenant.portal_user.groups.add(
+            Group.objects.get_or_create(name=TENANT_PORTAL_ROLE)[0]
+        )
+        UserProfile.objects.create(
+            user=tenant.portal_user,
+            name=tenant.name,
+            phone=tenant.phone,
+        )
+        wa_id = tenant.phone
         with patch.object(whatsapp_bot, "_post_message"):
             whatsapp_bot.handle_inbound_message(self._message(wa_id, text="hi"))
             whatsapp_bot.handle_inbound_message(
-                self._message(wa_id, text="sp_445566")
+                self._message(wa_id, text=f"+{wa_id}")
             )
             whatsapp_bot.handle_inbound_message(
                 self._message(wa_id, text=queue_sms.call_args.args[2]["code"])
@@ -18683,32 +18617,31 @@ class WhatsAppBotTests(TestCase):
         contact = WhatsAppContact.objects.get(wa_id=wa_id)
         self.assertIsNotNone(contact.verified_at)
 
-    def test_unactivated_tenant_activates_via_whatsapp_using_onboarding_challenge_otp(self):
-        import hashlib
+    @patch("users.whatsapp_bot.queue_template_sms")
+    def test_unactivated_tenant_activates_via_registered_phone_and_sms_otp(self, queue_sms):
         from users.models import TenantActivationChallenge, WhatsAppContact
         from users import whatsapp_bot
 
-        tenant, tenancy = self._tenant_with_tenancy("99")
-        tenant.portal_user = None
+        tenant, tenancy = self._tenant_with_tenancy("99", portal=False)
         tenant.is_provisional = True
-        tenant.national_id_or_passport = "ID-WA-ACTIVATE-99"
-        tenant.save(update_fields=["portal_user", "is_provisional", "national_id_or_passport", "updated_at"])
+        tenant.save(update_fields=["is_provisional", "updated_at"])
 
-        code = "654321"
         challenge = TenantActivationChallenge.objects.create(
             tenant=tenant,
             unit=tenancy.unit,
             token_hash="token-hash-99",
-            code_hash=hashlib.sha256(code.encode("utf-8")).hexdigest(),
+            code_hash="legacy-code-hash",
             phone_verification_required=True,
             expires_at=timezone.now() + timedelta(hours=48),
         )
 
-        wa_id = "254700009999"
+        wa_id = tenant.phone
         with patch.object(whatsapp_bot, "_post_message"):
             whatsapp_bot.handle_inbound_message(self._message(wa_id, text="hi"))
-            whatsapp_bot.handle_inbound_message(self._message(wa_id, text="ID-WA-ACTIVATE-99"))
-            whatsapp_bot.handle_inbound_message(self._message(wa_id, text=code))
+            whatsapp_bot.handle_inbound_message(self._message(wa_id, text=wa_id))
+            whatsapp_bot.handle_inbound_message(
+                self._message(wa_id, text=queue_sms.call_args.args[2]["code"])
+            )
 
         contact = WhatsAppContact.objects.get(wa_id=wa_id)
         self.assertIsNotNone(contact.verified_at)
@@ -18721,7 +18654,7 @@ class WhatsAppBotTests(TestCase):
         challenge.refresh_from_db()
         self.assertIsNotNone(challenge.used_at)
 
-    def test_landlord_without_activation_code_is_prompted_to_request_one(self):
+    def test_landlord_is_directed_to_portal_for_whatsapp_access(self):
         from users.models import Landlord, WhatsAppContact
         from users import whatsapp_bot
 
@@ -18734,14 +18667,14 @@ class WhatsAppBotTests(TestCase):
         wa_id = "254700008888"
         with patch.object(whatsapp_bot, "_post_message") as post:
             whatsapp_bot.handle_inbound_message(self._message(wa_id, text="hi"))
-            whatsapp_bot.handle_inbound_message(self._message(wa_id, text="LL-MAMA-01"))
+            whatsapp_bot.handle_inbound_message(self._message(wa_id, text=wa_id))
 
         contact = WhatsAppContact.objects.get(wa_id=wa_id)
         self.assertIsNone(contact.verified_at)
         self.assertEqual(contact.failed_verifications, 0)
         body = post.call_args.args[0]["text"]["body"]
-        self.assertIn("not ready to activate", body)
-        self.assertIn("resend the activation code", body)
+        self.assertIn("portal", body)
+        self.assertIn("registered phone number", body)
 
     @override_settings(
         WHATSAPP_BACKEND="users.whatsapp.ConsoleWhatsAppBackend",

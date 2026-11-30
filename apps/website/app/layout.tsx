@@ -1,15 +1,16 @@
 // app/layout.tsx
 import type { Metadata } from 'next';
+import { PortalNavigationProvider } from '../components/ui/PortalNavigation';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Property Operations | Multi-agency platform',
+  title: 'Legacy Agency | Property, in good hands',
   description:
-    'A Kenya-focused, multi-agency property operations platform, being delivered in phases.',
+    'Manage property portfolios, rental finances, leasing and resident service in one connected workspace with Legacy Agency.',
   openGraph: {
-    title: 'Property Operations | Multi-agency platform',
+    title: 'Legacy Agency | Property, in good hands',
     description:
-      'A Kenya-focused, multi-agency property operations platform, being delivered in phases.',
+      'Manage property portfolios, rental finances, leasing and resident service in one connected workspace with Legacy Agency.',
     type: 'website',
   },
 };
@@ -22,7 +23,7 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="font-sans bg-slate-50 text-slate-900 antialiased">
-        {children}
+        <PortalNavigationProvider>{children}</PortalNavigationProvider>
       </body>
     </html>
   );
