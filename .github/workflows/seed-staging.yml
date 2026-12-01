@@ -34,9 +34,13 @@ jobs:
           STAGING_USER: ${{ secrets.STAGING_USER }}
           SEED_PORTAL_PASSWORD: ${{ secrets.STAGING_SEED_PORTAL_PASSWORD }}
         run: |
-          ssh -i "$HOME/.ssh/staging" "$STAGING_USER@$STAGING_HOST" \
-            "cd /srv/legacy-real-estate/release && \
-             docker compose --env-file /srv/legacy-real-estate/.env \
-               -f tools/staging/docker-compose.yml exec -T core \
-               python manage.py seed_whatsapp_demo \
-               --portal-password '$SEED_PORTAL_PASSWORD'"
+          if [ -z "$SEED_PORTAL_PASSWORD" ]; then
+            echo "Set STAGING_SEED_PORTAL_PASSWORD in the staging GitHub environment." >&2
+            exit 1
+          fi
+          printf '%s' "$SEED_PORTAL_PASSWORD" |
+            ssh -i "$HOME/.ssh/staging" "$STAGING_USER@$STAGING_HOST" \
+              "cd /srv/legacy-real-estate/release && \
+               docker compose --env-file /srv/legacy-real-estate/.env \
+                 -f tools/staging/docker-compose.yml exec -T core \
+                 python manage.py seed_whatsapp_demo --portal-password-stdin"

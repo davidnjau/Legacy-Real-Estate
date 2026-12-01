@@ -72,7 +72,7 @@ class WhatsAppDemoSeedTests(TestCase):
         period_start = date(2026, 11, 1)
         next_period_start = date(2026, 12, 1)
         now = timezone.make_aware(datetime(2026, 11, 30, 12, 0))
-        demo_password = "local-demo-test-password"
+        demo_password = "local-demo-test'-$with-specials"
         with (
             patch.dict(
                 os.environ,
@@ -84,7 +84,12 @@ class WhatsAppDemoSeedTests(TestCase):
             patch("django.utils.timezone.localdate", return_value=today),
             patch("django.utils.timezone.now", return_value=now),
         ):
-            call_command("seed_whatsapp_demo", stdout=output)
+            with patch("sys.stdin", StringIO(demo_password)):
+                call_command(
+                    "seed_whatsapp_demo",
+                    portal_password_stdin=True,
+                    stdout=output,
+                )
             director = get_user_model().objects.get(
                 username="demo-director@legacyhomes.live"
             )
@@ -380,6 +385,15 @@ class WhatsAppDemoSeedTests(TestCase):
         with patch.dict(os.environ, env):
             with self.assertRaises(CommandError):
                 call_command("seed_whatsapp_demo", stdout=StringIO())
+
+        self.assertEqual(Property.objects.count(), before)
+
+    def test_seed_rejects_empty_portal_password_from_stdin_before_writing(self):
+        before = Property.objects.count()
+
+        with patch("sys.stdin", StringIO("")):
+            with self.assertRaisesRegex(CommandError, "cannot be empty"):
+                call_command("seed_whatsapp_demo", portal_password_stdin=True)
 
         self.assertEqual(Property.objects.count(), before)
 

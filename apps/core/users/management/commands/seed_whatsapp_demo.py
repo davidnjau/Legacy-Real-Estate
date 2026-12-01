@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import sys
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 
@@ -314,8 +315,18 @@ class Command(BaseCommand):
             help="Set a shared password for demo portal users; otherwise new users "
             "have unusable passwords and residents use phone OTP.",
         )
+        parser.add_argument(
+            "--portal-password-stdin",
+            action="store_true",
+            help="Read the shared demo portal password from standard input.",
+        )
 
     def handle(self, *args, **options):
+        if options["portal_password_stdin"]:
+            options["portal_password"] = sys.stdin.read()
+            if not options["portal_password"]:
+                raise CommandError("The portal password input cannot be empty.")
+
         phones = self._configured_phones()
         landlord_nairobi_phone = self._configured_landlord_nairobi_phone(phones)
         configured_phones = {
