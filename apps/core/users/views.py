@@ -60,6 +60,7 @@ from users.financial_payments import post_tenant_payment_accounting
 from users.financial_remittances import (
     record_landlord_remittance_payout as post_landlord_remittance_payout,
     record_move_out_payout_accounting,
+    record_remittance_tax_liabilities,
     record_property_expense_payment,
 )
 from users.move_in_accounting import (
@@ -184,8 +185,10 @@ from users.roles import (
     SUPER_ADMIN_ROLE,
     TENANT_PORTAL_ROLE,
     requires_finance_mfa,
+    tenant_portal_access_ended,
 )
 from users.sms import queue_template_sms
+from users.tenant_access import deactivate_tenant_portal_if_settled
 from users.totp import (
     decrypt_secret,
     encrypt_secret,
@@ -980,6 +983,8 @@ def update_property_officer_viewing(request, viewing_id):
 
 
 def _has_role(user, role_name):
+    if role_name == TENANT_PORTAL_ROLE and tenant_portal_access_ended(user):
+        return False
     profile = getattr(user, "profile", None)
     if role_name in {
         TENANT_PORTAL_ROLE,
@@ -1136,10 +1141,22 @@ def _ensure_tenant_portal_account(tenant, existing_user=None):
     membership = _agency_account_membership(profile, user, tenant.branch.agency)
     membership.branches.add(tenant.branch)
     membership.roles.add(role)
-    if tenant.portal_user_id != user.pk or tenant.is_provisional:
+    if (
+        tenant.portal_user_id != user.pk
+        or tenant.is_provisional
+        or tenant.portal_access_ended_at is not None
+    ):
         tenant.portal_user = user
         tenant.is_provisional = False
-        tenant.save(update_fields=["portal_user", "is_provisional", "updated_at"])
+        tenant.portal_access_ended_at = None
+        tenant.save(
+            update_fields=[
+                "portal_user",
+                "is_provisional",
+                "portal_access_ended_at",
+                "updated_at",
+            ]
+        )
     return user
 
 
@@ -6718,6 +6735,10 @@ def record_move_out_payout(request, settlement_id):
                     str(notification_error),
                     "move-out-notification-unavailable",
                 )
+            deactivate_tenant_portal_if_settled(
+                locked.tenancy.tenant_id,
+                request=request,
+            )
     except IntegrityError:
         logger.exception("Could not record move-out payout for settlement %s.", settlement_id)
         return _problem(
@@ -16797,6 +16818,11 @@ def decide_landlord_remittance(request, remittance_id):
         remittance.rejection_reason = review_note if action == "reject" else ""
         try:
             remittance.full_clean()
+            if action == "approve":
+                record_remittance_tax_liabilities(
+                    remittance=remittance,
+                    recorded_by=request.user,
+                )
             remittance.save(update_fields=[
                 "status",
                 "reviewed_by",
@@ -22219,6 +22245,63 @@ def property_officer_monthly_ledger(request):
     previous_invoice_ids = [invoice.pk for invoice in previous_invoices]
     selected_invoice_ids = [invoice.pk for invoice in selected_invoices]
     all_invoice_ids = previous_invoice_ids + selected_invoice_ids
+    invoice_paid_totals = {
+        row["invoice_id"]: row["total"] or Decimal("0.00")
+        for row in PaymentAllocation.objects.filter(
+            invoice_id__in=selected_invoice_ids,
+            created_at__date__lte=as_of,
+            payment__received_at__date__lte=as_of,
+        )
+        .exclude(
+            payment__instrument_status__in=(
+                Payment.INSTRUMENT_PENDING,
+                Payment.INSTRUMENT_BOUNCED,
+            )
+        )
+        .values("invoice_id")
+        .annotate(total=Sum("amount"))
+    }
+    invoice_waived_totals = {
+        row["invoice_id"]: row["total"] or Decimal("0.00")
+        for row in ArrearsWaiver.objects.filter(
+            invoice_id__in=selected_invoice_ids,
+            approved_at__date__lte=as_of,
+        )
+        .values("invoice_id")
+        .annotate(total=Sum("amount"))
+    }
+    invoice_records = []
+    for invoice in selected_invoices:
+        paid = invoice_paid_totals.get(invoice.pk, Decimal("0.00"))
+        waived = invoice_waived_totals.get(invoice.pk, Decimal("0.00"))
+        balance = max(invoice.total - paid - waived, Decimal("0.00"))
+        status = (
+            "cleared"
+            if balance == 0
+            else "partial"
+            if paid > 0 or waived > 0
+            else "unpaid"
+        )
+        tenancy = invoice.tenancy
+        property_obj = tenancy.unit.property
+        invoice_records.append(
+            {
+                "id": invoice.pk,
+                "invoice_number": invoice.number,
+                "property_id": property_obj.pk,
+                "property_name": property_obj.name,
+                "branch_name": property_obj.branch.name,
+                "unit_code": tenancy.unit.code,
+                "tenant_name": tenancy.tenant.name,
+                "period_start": invoice.period_start.isoformat(),
+                "due_date": invoice.due_date.isoformat(),
+                "total": str(invoice.total),
+                "paid": str(paid),
+                "waived": str(waived),
+                "balance": str(balance),
+                "status": status,
+            }
+        )
 
     prior_allocated_by_tenancy = {
         row["invoice__tenancy_id"]: row["total"] or Decimal("0.00")
@@ -22402,7 +22485,13 @@ def property_officer_monthly_ledger(request):
         "partial": sum(row["status"] == "partial" for row in rows),
         "unpaid": sum(row["status"] == "unpaid" for row in rows),
     }
-    return JsonResponse({"month": month, "as_of": as_of.isoformat(), "summary": summary, "ledger": rows})
+    return JsonResponse({
+        "month": month,
+        "as_of": as_of.isoformat(),
+        "summary": summary,
+        "ledger": rows,
+        "invoice_records": invoice_records,
+    })
 
 
 def _property_officer_ledger_period(request, *, allow_future=False):
@@ -26526,6 +26615,15 @@ def tenant_dashboard(request):
         "exit_inspection",
         "notice",
     ).order_by("-created_at")
+    shortfall_balances = {
+        row["settlement_id"]: max(
+            row["amount"] - row["amount_collected"],
+            zero,
+        )
+        for row in TenantExitReceivable.objects.filter(
+            settlement__in=move_out_settlements
+        ).values("settlement_id", "amount", "amount_collected")
+    }
     paybill_number = (
         _property_paybill_number(active_tenancy.unit.property)
         if active_tenancy
@@ -26620,6 +26718,12 @@ def tenant_dashboard(request):
                     "damages_amount": str(settlement.damages_amount),
                     "deduction_from_deposit": str(settlement.deduction_from_deposit),
                     "shortfall_amount": str(settlement.shortfall_amount),
+                    "shortfall_balance": str(
+                        shortfall_balances.get(
+                            settlement.pk,
+                            settlement.shortfall_amount,
+                        )
+                    ),
                     "final_readings": settlement.final_readings,
                     "damage_items": settlement.damage_items,
                     "maintenance_required": settlement.maintenance_required,
@@ -26852,9 +26956,16 @@ def tenant_payment_receipt_pdf(request, payment_id):
 
 @require_GET
 def tenant_move_out_settlement_statement(request, settlement_id):
-    tenant, error = _move_out_tenant(request)
-    if error:
-        return error
+    tenant = None
+    if request.user.is_authenticated:
+        tenant = Tenant.objects.filter(
+            portal_user=request.user,
+            portal_access_ended_at__isnull=False,
+        ).first()
+    if tenant is None:
+        tenant, error = _move_out_tenant(request)
+        if error:
+            return error
     settlement = (
         MoveOutSettlement.objects.filter(
             pk=settlement_id,

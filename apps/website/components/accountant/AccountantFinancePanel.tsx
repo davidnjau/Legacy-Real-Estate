@@ -71,6 +71,13 @@ export default function AccountantFinancePanel({ section, treasuryView = 'all' }
   const [ageBucket, setAgeBucket] = useState('');
   const [arrearsPage, setArrearsPage] = useState(1);
   const [depositsPage, setDepositsPage] = useState(1);
+  const [depositSearch, setDepositSearch] = useState('');
+  const [depositProperty, setDepositProperty] = useState('');
+  const [depositStatus, setDepositStatus] = useState('');
+  const [depositFrom, setDepositFrom] = useState('');
+  const [depositTo, setDepositTo] = useState('');
+  const [depositMinAmount, setDepositMinAmount] = useState('');
+  const [depositMaxAmount, setDepositMaxAmount] = useState('');
   const [date, setDate] = useState(today);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -140,6 +147,30 @@ export default function AccountantFinancePanel({ section, treasuryView = 'all' }
     );
   }
 
+  const depositProperties = Array.from(new Set([
+    ...(treasury?.deposit_refunds ?? []).map((refund) => refund.property),
+    ...(treasury?.shortfalls ?? []).map((shortfall) => shortfall.property),
+  ])).sort((left, right) => left.localeCompare(right));
+  const matchesDepositFilters = (tenant: string, property: string, moveOutDate: string, amount: string) => {
+    const search = depositSearch.trim().toLocaleLowerCase();
+    const numericAmount = Number(amount);
+    return (
+      (!search || `${tenant} ${property}`.toLocaleLowerCase().includes(search)) &&
+      (!depositProperty || property === depositProperty) &&
+      (!depositFrom || moveOutDate >= depositFrom) &&
+      (!depositTo || moveOutDate <= depositTo) &&
+      (!depositMinAmount || numericAmount >= Number(depositMinAmount)) &&
+      (!depositMaxAmount || numericAmount <= Number(depositMaxAmount))
+    );
+  };
+  const filteredRefunds = (treasury?.deposit_refunds ?? []).filter((refund) =>
+    (!depositStatus || refund.settlement_status === depositStatus) &&
+    matchesDepositFilters(refund.tenant, refund.property, refund.move_out_date, refund.amount),
+  );
+  const filteredShortfalls = (treasury?.shortfalls ?? []).filter((shortfall) =>
+    matchesDepositFilters(shortfall.tenant, shortfall.property, shortfall.move_out_date, shortfall.balance),
+  );
+
   return (
     <div className="space-y-6">
       {notice && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">{notice}</p>}
@@ -185,29 +216,60 @@ export default function AccountantFinancePanel({ section, treasuryView = 'all' }
           <section className="rounded-xl border border-slate-200 bg-white p-5">
             <h2 className={subheading}>Pot 3 refunds & exit shortfalls</h2>
             <p className="mt-1 text-sm text-slate-600">Refunds listed here require Manager approval first. Record the external payout reference after payment; this screen does not initiate M-Pesa or bank transfers.</p>
-            <div className="mt-4 space-y-3">
-              {treasury?.deposit_refunds.map((refund) => (
-                <article key={refund.id} className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-slate-50 p-3">
-                  <div><strong>{refund.tenant}</strong><p className="text-xs text-slate-600">{refund.property} · {refund.move_out_date} · {currency.format(Number(refund.amount))} · {refund.settlement_status}</p></div>
-                  {refund.settlement_status === 'approved' && <form onSubmit={(event) => void recordRefund(event, refund.settlement_id)} className="flex flex-wrap items-end gap-2"><label className="text-xs font-semibold">Payout reference<input className={inputClass} name="payout_reference" maxLength={100} required /></label><label className="text-xs font-semibold">Payout date<input className={inputClass} name="payout_date" type="date" defaultValue={date} required /></label><button className={buttonClass} disabled={busy}>Record payout</button></form>}
-                </article>
-              ))}
-              {treasury?.deposit_refunds.length === 0 && <p className="text-sm text-slate-500">No approved deposit refunds are awaiting payout.</p>}
+            <div className="mt-4 grid gap-3 rounded-lg bg-slate-50 p-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="text-xs font-semibold">Search tenant/property<input className={inputClass} value={depositSearch} onChange={(event) => setDepositSearch(event.target.value)} placeholder="Name or property" /></label>
+              <label className="text-xs font-semibold">Property<select className={inputClass} value={depositProperty} onChange={(event) => setDepositProperty(event.target.value)}><option value="">All properties</option>{depositProperties.map((property) => <option key={property} value={property}>{property}</option>)}</select></label>
+              <label className="text-xs font-semibold">Refund status<select className={inputClass} value={depositStatus} onChange={(event) => setDepositStatus(event.target.value)}><option value="">All statuses</option>{Array.from(new Set((treasury?.deposit_refunds ?? []).map((refund) => refund.settlement_status))).sort().map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}</select></label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-xs font-semibold">Move-out from<input className={inputClass} type="date" value={depositFrom} onChange={(event) => setDepositFrom(event.target.value)} /></label>
+                <label className="text-xs font-semibold">Move-out to<input className={inputClass} type="date" value={depositTo} onChange={(event) => setDepositTo(event.target.value)} /></label>
+              </div>
+              <label className="text-xs font-semibold">Minimum amount / balance<input className={inputClass} type="number" min="0" step="0.01" value={depositMinAmount} onChange={(event) => setDepositMinAmount(event.target.value)} /></label>
+              <label className="text-xs font-semibold">Maximum amount / balance<input className={inputClass} type="number" min="0" step="0.01" value={depositMaxAmount} onChange={(event) => setDepositMaxAmount(event.target.value)} /></label>
             </div>
-            <div className="mt-5 space-y-3 border-t border-slate-200 pt-4">
+            <div className="mt-4 overflow-x-auto rounded-lg border border-slate-200">
+              <table className="w-full min-w-[900px] text-left text-sm">
+                <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                  <tr><th className="px-3 py-2">Tenant</th><th className="px-3 py-2">Property</th><th className="px-3 py-2">Move-out</th><th className="px-3 py-2">Refund amount</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Action</th></tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredRefunds.map((refund) => (
+                    <tr key={refund.id}>
+                      <td className="px-3 py-3 font-semibold">{refund.tenant}</td>
+                      <td className="px-3 py-3">{refund.property}</td>
+                      <td className="px-3 py-3">{refund.move_out_date}</td>
+                      <td className="px-3 py-3">{currency.format(Number(refund.amount))}</td>
+                      <td className="px-3 py-3 capitalize">{refund.settlement_status.replaceAll('_', ' ')}</td>
+                      <td className="px-3 py-3">{refund.settlement_status === 'approved' ? <form onSubmit={(event) => void recordRefund(event, refund.settlement_id)} className="flex items-end gap-2"><label className="text-xs">Payout reference<input className={inputClass} name="payout_reference" maxLength={100} required /></label><label className="text-xs">Payout date<input className={inputClass} name="payout_date" type="date" defaultValue={date} required /></label><button className={buttonClass} disabled={busy}>Record payout</button></form> : '—'}</td>
+                    </tr>
+                  ))}
+                  {filteredRefunds.length === 0 && <tr><td colSpan={6} className="px-3 py-5 text-center text-slate-500">{treasury?.deposit_refunds.length ? 'No refunds match these filters.' : 'No approved deposit refunds are awaiting payout.'}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-5 border-t border-slate-200 pt-4">
               <h3 className="font-bold">Tenant exit shortfalls</h3>
-              {treasury?.shortfalls.map((shortfall) => (
-                <article key={shortfall.id} className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-slate-50 p-3">
-                  <div><strong>{shortfall.tenant}</strong><p className="text-xs text-slate-600">{shortfall.property} · {shortfall.move_out_date} · Remaining {currency.format(Number(shortfall.balance))} of {currency.format(Number(shortfall.amount))}</p></div>
-                  <form onSubmit={(event) => void submit(event, `/api/accountant/workflows/shortfalls/${shortfall.id}/collections`, 'Shortfall collection posted.', loadTreasury)} className="grid gap-2 sm:grid-cols-4">
-                    <input className={inputClass} name="amount" type="number" min="0.01" max={shortfall.balance} step="0.01" placeholder="Amount" required />
-                    <select className={inputClass} name="account_id" required defaultValue=""><option value="" disabled>Pot 2 account</option>{treasury?.accounts.filter((account) => account.pot === 'landlord_trust').map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select>
-                    <input className={inputClass} name="reference" maxLength={100} placeholder="Payment reference" required />
-                    <div className="flex gap-2"><input className={inputClass} name="received_date" type="date" defaultValue={date} required /><button className={buttonClass} disabled={busy}>Record</button></div>
-                  </form>
-                </article>
-              ))}
-              {treasury?.shortfalls.length === 0 && <p className="text-sm text-slate-500">No outstanding exit shortfalls.</p>}
+              <div className="mt-3 overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full min-w-[900px] text-left text-sm">
+                  <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                    <tr><th className="px-3 py-2">Tenant</th><th className="px-3 py-2">Property</th><th className="px-3 py-2">Move-out</th><th className="px-3 py-2">Original shortfall</th><th className="px-3 py-2">Collected</th><th className="px-3 py-2">Balance</th><th className="px-3 py-2">Action</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredShortfalls.map((shortfall) => (
+                      <tr key={shortfall.id}>
+                        <td className="px-3 py-3 font-semibold">{shortfall.tenant}</td>
+                        <td className="px-3 py-3">{shortfall.property}</td>
+                        <td className="px-3 py-3">{shortfall.move_out_date}</td>
+                        <td className="px-3 py-3">{currency.format(Number(shortfall.amount))}</td>
+                        <td className="px-3 py-3">{currency.format(Number(shortfall.amount_collected))}</td>
+                        <td className="px-3 py-3 font-semibold">{currency.format(Number(shortfall.balance))}</td>
+                        <td className="px-3 py-3"><form onSubmit={(event) => void submit(event, `/api/accountant/workflows/shortfalls/${shortfall.id}/collections`, 'Shortfall collection posted.', loadTreasury)} className="grid min-w-[360px] gap-2 sm:grid-cols-2"><input className={inputClass} name="amount" type="number" min="0.01" max={shortfall.balance} step="0.01" placeholder="Amount" required /><select className={inputClass} name="account_id" required defaultValue=""><option value="" disabled>Pot 2 account</option>{treasury?.accounts.filter((account) => account.pot === 'landlord_trust').map((account) => <option key={account.id} value={account.id}>{account.code} · {account.name}</option>)}</select><input className={inputClass} name="reference" maxLength={100} placeholder="Payment reference" required /><div className="flex gap-2"><input className={inputClass} name="received_date" type="date" defaultValue={date} required /><button className={buttonClass} disabled={busy}>Record</button></div></form></td>
+                      </tr>
+                    ))}
+                    {filteredShortfalls.length === 0 && <tr><td colSpan={7} className="px-3 py-5 text-center text-slate-500">{treasury?.shortfalls.length ? 'No shortfalls match these filters.' : 'No outstanding exit shortfalls.'}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </section>
           </>}

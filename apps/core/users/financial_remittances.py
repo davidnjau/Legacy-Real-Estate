@@ -466,6 +466,82 @@ def record_landlord_remittance_payout(*, remittance, paid_by, payment_reference,
     )
 
 
+@transaction.atomic
+def record_remittance_tax_liabilities(*, remittance, recorded_by, effective_at=None):
+    remittance = (
+        LandlordRemittance.objects.select_for_update()
+        .select_related("landlord__branch__agency")
+        .get(pk=remittance.pk)
+    )
+    if remittance.status not in {
+        LandlordRemittance.STATUS_AWAITING_APPROVAL,
+        LandlordRemittance.STATUS_APPROVED,
+        LandlordRemittance.STATUS_NO_PAYOUT,
+    }:
+        raise ValidationError("Tax liabilities can only be recorded for a remittance being approved or already approved.")
+    reference = f"LANDLORD-REMITTANCE-{remittance.pk}-TAX-ACCRUAL"
+    existing = JournalEntry.objects.filter(
+        agency=remittance.landlord.branch.agency,
+        reference=reference,
+    ).first()
+    if existing is not None:
+        return existing
+
+    agency = remittance.landlord.branch.agency
+    accounts = ensure_default_chart_of_accounts(agency)
+    lines = []
+    for property_line in remittance.property_lines.select_related("property").order_by("property_id", "id"):
+        mri_amount = property_line.tax_amount or ZERO
+        vat_amount = property_line.vat_amount
+        if mri_amount + vat_amount <= ZERO:
+            continue
+        lines.append(
+            {
+                "account": accounts["2000"],
+                "debit": mri_amount + vat_amount,
+                "credit": ZERO,
+                "property": property_line.property,
+                "landlord": remittance.landlord,
+                "memo": f"Tax withheld for remittance {remittance.pk}",
+            }
+        )
+        if mri_amount > ZERO:
+            lines.append(
+                {
+                    "account": accounts["2310"],
+                    "debit": ZERO,
+                    "credit": mri_amount,
+                    "property": property_line.property,
+                    "landlord": remittance.landlord,
+                    "memo": "Landlord MRI withholding payable",
+                }
+            )
+        if vat_amount > ZERO:
+            lines.append(
+                {
+                    "account": accounts["2320"],
+                    "debit": ZERO,
+                    "credit": vat_amount,
+                    "property": property_line.property,
+                    "landlord": remittance.landlord,
+                    "memo": "Agency output VAT payable",
+                }
+            )
+    if not lines:
+        return None
+    return post_journal_entry(
+        agency=agency,
+        reference=reference,
+        event_type="tax_withholding",
+        description=f"Tax liabilities accrued for landlord remittance {remittance.pk}",
+        effective_at=effective_at or timezone.now(),
+        created_by=recorded_by,
+        origin_type="landlord_remittance",
+        origin_id=remittance.pk,
+        lines=lines,
+    )
+
+
 def _move_out_deposit_liability_split(settlement):
     tenancy = settlement.tenancy
     deposit_allocations = (

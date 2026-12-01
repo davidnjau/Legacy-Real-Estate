@@ -205,18 +205,27 @@ def post_move_in_payment(payment):
     grouped = defaultdict(lambda: ZERO)
     for allocation in allocations:
         grouped[(credit_codes[allocation.charge_category], allocation.charge_category)] += allocation.amount
+    cash_codes = {"2100": "1050", "2110": "1050", "2120": "1100"}
+    cash_by_account = defaultdict(lambda: ZERO)
+    for (account_code, _), amount in grouped.items():
+        cash_by_account[cash_codes.get(account_code, "1000")] += amount
+    tenancy = (
+        settlement.tenant.tenancies.filter(unit=settlement.unit).first()
+        if settlement.tenant_id
+        else None
+    )
     lines = [
         {
-            "account": accounts["1000"],
-            "debit": payment.amount,
+            "account": accounts[account_code],
+            "debit": amount,
             "credit": ZERO,
             "property": settlement.unit.property,
             "landlord": settlement.unit.property.landlord,
-            "tenancy": settlement.tenant.tenancies.filter(unit=settlement.unit).first()
-            if settlement.tenant_id
-            else None,
+            "tenancy": tenancy,
             "memo": f"Move-in receipt {payment.pk}",
         }
+        for account_code, amount in sorted(cash_by_account.items())
+        if amount > ZERO
     ]
     for (account_code, category), amount in grouped.items():
         lines.append(
@@ -226,7 +235,7 @@ def post_move_in_payment(payment):
                 "credit": amount,
                 "property": settlement.unit.property,
                 "landlord": settlement.unit.property.landlord,
-                "tenancy": lines[0]["tenancy"],
+                "tenancy": tenancy,
                 "charge_category": category,
                 "memo": f"Move-in {category.replace('_', ' ')}",
             }

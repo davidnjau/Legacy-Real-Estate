@@ -7,6 +7,7 @@ from users.accountant_tax_exports import (
     accountant_tax_exports,
     accountant_tax_filing_evidence,
     accountant_tax_filing_evidence_download,
+    accountant_tax_filing_payment,
     accountant_tax_move_in_etims_reference,
 )
 from users.accountant_workflows import (
@@ -318,6 +319,11 @@ urlpatterns = [
         "api/v1/accountant/tax-exports/filings/<int:filing_id>/evidence",
         accountant_tax_filing_evidence,
         name="accountant-tax-filing-evidence",
+    ),
+    path(
+        "api/v1/accountant/tax-exports/filings/<int:filing_id>/payment",
+        accountant_tax_filing_payment,
+        name="accountant-tax-filing-payment",
     ),
     path(
         "api/v1/accountant/tax-exports/filings/<int:filing_id>/evidence/download",

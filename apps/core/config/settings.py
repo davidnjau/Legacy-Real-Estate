@@ -271,6 +271,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "users.tasks.generate_monthly_remittances",
         "schedule": crontab(minute=5, hour=0, day_of_month="10"),
     },
+    "purge-expired-move-out-inspection-evidence": {
+        "task": "users.tasks.purge_expired_move_out_inspection_evidence",
+        "schedule": crontab(minute=0, hour=3),
+    },
 }
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"

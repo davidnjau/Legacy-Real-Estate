@@ -32,6 +32,7 @@ from users.models import (
     Property,
     TenantExitReceivable,
 )
+from users.tenant_access import deactivate_tenant_portal_if_settled
 
 CENT = Decimal("0.01")
 
@@ -433,6 +434,10 @@ def accountant_collect_exit_shortfall(request, receivable_id):
                 "reference": reference.strip(),
                 "journal_entry_id": entry.pk,
             },
+        )
+        deactivate_tenant_portal_if_settled(
+            receivable.tenant_id,
+            request=request,
         )
     return JsonResponse(
         {

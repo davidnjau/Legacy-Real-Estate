@@ -17,6 +17,7 @@ from users.financial_policies import (
     next_month_start,
     propose_agreement_terms,
 )
+from users.move_in_accounting import post_move_in_payment
 from users.models import (
     AccountingPeriodLock,
     AgreementTermVersion,
@@ -345,6 +346,53 @@ class FinancialRemittanceTests(TestCase):
         )
         self.assertEqual(filing.taxable_amount, Decimal("168.97"))
         self.assertEqual(filing.tax_amount, Decimal("27.03"))
+
+    def test_move_in_receipts_split_deposits_into_deposit_trust_cash(self):
+        settlement = MoveInSettlement.objects.create(
+            unit=self.unit,
+            tenant_name="Deposit Trust Tenant",
+            tenant_email="deposit-trust@example.test",
+            tenant_phone="254712345679",
+            expected_move_in_date=date(2026, 11, 15),
+            deposit_amount=Decimal("500.00"),
+            rent_amount=Decimal("1000.00"),
+            total_required=Decimal("1500.00"),
+        )
+        payment = MoveInPayment.objects.create(
+            settlement=settlement,
+            amount=Decimal("1500.00"),
+            method=MoveInPayment.METHOD_MANUAL,
+            payment_date=date(2026, 11, 15),
+            recorded_by=self.preparer,
+            status=MoveInPayment.STATUS_SUCCESS,
+        )
+        MoveInPaymentAllocation.objects.create(
+            payment=payment,
+            charge_category=InvoiceLine.CATEGORY_SECURITY_DEPOSIT,
+            amount=Decimal("500.00"),
+            description="Security deposit",
+        )
+        MoveInPaymentAllocation.objects.create(
+            payment=payment,
+            charge_category=InvoiceLine.CATEGORY_BASE_RENT,
+            amount=Decimal("1000.00"),
+            description="Rent",
+        )
+
+        entry = post_move_in_payment(payment)
+
+        self.assertEqual(
+            entry.lines.get(account__code="1050").debit,
+            Decimal("500.00"),
+        )
+        self.assertEqual(
+            entry.lines.get(account__code="1000").debit,
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            sum(entry.lines.values_list("debit", flat=True)),
+            sum(entry.lines.values_list("credit", flat=True)),
+        )
 
     def test_agreement_mri_mode_overrides_legacy_agency_filing_mode(self):
         self._payment(

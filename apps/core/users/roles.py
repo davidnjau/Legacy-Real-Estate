@@ -26,7 +26,21 @@ def requires_finance_mfa(user):
     return any(has_role(user, role_name) for role_name in FINANCE_ROLE_NAMES)
 
 
+def tenant_portal_access_ended(user):
+    from users.models import Tenant
+
+    return bool(
+        getattr(user, "pk", None)
+        and Tenant.objects.filter(
+            portal_user_id=user.pk,
+            portal_access_ended_at__isnull=False,
+        ).exists()
+    )
+
+
 def has_role(user, role_name):
+    if role_name == TENANT_PORTAL_ROLE and tenant_portal_access_ended(user):
+        return False
     profile = getattr(user, "profile", None)
     if profile is not None and profile.agency_memberships.filter(
         roles__isnull=False

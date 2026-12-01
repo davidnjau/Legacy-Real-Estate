@@ -109,6 +109,7 @@ from users.models import (
     TenantActivationChallenge,
     TenantCredit,
     TenantDocument,
+    TenantExitReceivable,
     TaxConfiguration,
     TaxFiling,
     TOTPLoginChallenge,
@@ -1020,6 +1021,8 @@ class UserAccessTests(TestCase):
         )
         membership.roles.add(Group.objects.get(name=SUPER_ADMIN_ROLE))
         today = timezone.localdate()
+        period_end = today.replace(day=1) - timedelta(days=1)
+        period_start = period_end.replace(day=1)
         landlord = Landlord.objects.create(
             branch=self.nairobi,
             name="Financials Remittance Landlord",
@@ -1029,8 +1032,8 @@ class UserAccessTests(TestCase):
         remittance_rows = [
             LandlordRemittance(
                 landlord=landlord,
-                period_start=today.replace(day=1),
-                period_end=today,
+                period_start=period_start,
+                period_end=period_end,
                 revision=index,
                 statement_snapshot={"items": []},
                 collected_amount=Decimal("10.00"),
@@ -1042,15 +1045,24 @@ class UserAccessTests(TestCase):
             )
             for index in range(1, 202)
         ]
+        remittance_rows[0].prepared_by = None
         LandlordRemittance.objects.bulk_create(remittance_rows)
         self.client.force_login(director)
 
         response = self.client.get(
             f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
+            f"&month={period_start.strftime('%Y-%m')}"
         )
         self.assertEqual(response.status_code, 200, response.content)
         payload = response.json()
         self.assertEqual(len(payload["remittances"]), 201)
+        self.assertIsNone(
+            next(
+                item
+                for item in payload["remittances"]
+                if item["id"] == remittance_rows[0].pk
+            )["prepared_by"]
+        )
         self.assertNotIn("waiver_requests", payload)
         self.assertNotIn("pending_waiver_count", payload)
         self.assertNotIn("pending_approval", payload["summary"])
@@ -1059,7 +1071,7 @@ class UserAccessTests(TestCase):
 
         other_branch_response = self.client.get(
             f"/api/v1/director/financials?agency_id={self.nairobi.agency_id}"
-            f"&branch_id={self.nakuru.pk}"
+            f"&branch_id={self.nakuru.pk}&month={period_start.strftime('%Y-%m')}"
         )
         self.assertEqual(other_branch_response.status_code, 200, other_branch_response.content)
         self.assertEqual(other_branch_response.json()["remittances"], [])
@@ -1224,14 +1236,34 @@ class UserAccessTests(TestCase):
             calendar.monthrange(period_start.year, period_start.month)[1],
         )
         issued_previous_month = period_start - timedelta(days=1)
+        landlord = Landlord.objects.create(
+            branch=self.nairobi,
+            name="Period Report Landlord",
+            id_or_registration_number="PERIOD-REPORT-LANDLORD",
+            phone="254712349812",
+        )
         property_obj = Property.objects.create(
             branch=self.nairobi,
+            landlord=landlord,
             name="Period Report Property",
             property_type="Apartment",
             location="Nairobi",
+            tax_classification=Property.TAX_CLASSIFICATION_RESIDENTIAL,
             amenities=["Parking"],
             house_rules={"statements": ["Quiet hours after 10 PM"]},
             default_handover_items=[{"name": "Keys", "quantity": 2}],
+        )
+        ManagementAgreement.objects.create(
+            landlord=landlord,
+            property=property_obj,
+            effective_from=period_start,
+            commission_model="percentage",
+            commission_rate=Decimal("8.00"),
+            mri_enabled=True,
+            terms={
+                "property_classification": "residential",
+                "mri_mode": "agency_withholds",
+            },
         )
         other_property = Property.objects.create(
             branch=self.nairobi,
@@ -1273,6 +1305,11 @@ class UserAccessTests(TestCase):
             tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
             start_date=period_start,
             due_day=5,
+        )
+        DepositAccount.objects.create(
+            tenancy=tenancy,
+            target_amount=Decimal("1200.00"),
+            balance=Decimal("1200.00"),
         )
         UnitCharge.objects.create(
             unit=unit,
@@ -1339,6 +1376,24 @@ class UserAccessTests(TestCase):
             approved_at=timezone.now(),
             status=PropertyExpense.STATUS_APPROVED,
         )
+        TaxFiling.objects.create(
+            agency=self.nairobi.agency,
+            tax_type=TaxFiling.TAX_VAT,
+            period_start=period_start,
+            period_end=period_end,
+            due_date=period_end,
+            taxable_amount=Decimal("2000.00"),
+            tax_amount=Decimal("320.00"),
+        )
+        TaxFiling.objects.create(
+            agency=self.nairobi.agency,
+            tax_type=TaxFiling.TAX_MRI_WITHHELD,
+            period_start=period_start,
+            period_end=period_end,
+            due_date=period_end,
+            taxable_amount=Decimal("10000.00"),
+            tax_amount=Decimal("750.00"),
+        )
         other_tenant = Tenant.objects.create(
             branch=self.nairobi,
             tenant_type=Tenant.INDIVIDUAL,
@@ -1382,6 +1437,13 @@ class UserAccessTests(TestCase):
         self.assertEqual(summary["move_in_collected"], "500.00")
         self.assertEqual(summary["move_out_refund_issued"], "0.00")
         self.assertEqual(summary["move_out_refund_paid"], "0.00")
+        self.assertEqual(summary["vat_due"], "320.00")
+        self.assertEqual(summary["mri_withheld"], "750.00")
+        self.assertEqual(summary["mri_self_filed"], "0.00")
+        self.assertEqual(
+            financials.json()["three_pot_balances"]["tenant_deposit_liability"],
+            "1200.00",
+        )
         self.assertEqual(summary["paid_against_invoices"], "0.00")
         self.assertEqual(summary["arrears"], "600.00")
 
@@ -1417,6 +1479,9 @@ class UserAccessTests(TestCase):
         self.assertEqual(payload["summary"]["expenses"], "250.00")
         self.assertEqual(payload["property"]["unit_count"], 1)
         self.assertEqual(payload["property"]["amenities"], ["Parking"])
+        self.assertEqual(payload["property"]["tax_classification"], "residential")
+        self.assertEqual(payload["property"]["agreement"]["commission_rate"], "8.00")
+        self.assertEqual(payload["property"]["agreement"]["mri_mode"], "agency_withholds")
         self.assertEqual(payload["property"]["house_rules"]["statements"], ["Quiet hours after 10 PM"])
         self.assertEqual(payload["property"]["default_handover_items"], [{"name": "Keys", "quantity": 2}])
         self.assertEqual(payload["property"]["unit_types"][0]["utilities"][0]["name"], "Water")
@@ -1432,6 +1497,8 @@ class UserAccessTests(TestCase):
             item for item in property_list.json()["properties"] if item["id"] == property_obj.pk
         )
         self.assertEqual(listed_property["unit_types"][0]["name"], "One bedroom")
+        self.assertEqual(listed_property["tax_classification"], "residential")
+        self.assertEqual(listed_property["agreement"]["commission_rate"], "8.00")
         self.assertEqual(listed_property["amenities"], ["Parking"])
         self.assertEqual(listed_property["default_handover_items"], [{"name": "Keys", "quantity": 2}])
 
@@ -3920,6 +3987,16 @@ class UserAccessTests(TestCase):
         self.assertEqual(row["remaining"], "800.00")
         self.assertEqual(len(row["bill_lines"]), 2)
         self.assertEqual(len(row["payments"]), 2)
+        invoice_records = {
+            item["invoice_number"]: item for item in payload["invoice_records"]
+        }
+        self.assertEqual(
+            set(invoice_records),
+            {current_invoice.number, unpaid_invoice.number},
+        )
+        self.assertEqual(invoice_records[current_invoice.number]["paid"], "100.00")
+        self.assertEqual(invoice_records[current_invoice.number]["balance"], "1150.00")
+        self.assertEqual(invoice_records[unpaid_invoice.number]["status"], "unpaid")
         self.assertEqual(
             row["waiver_notes"],
             [
@@ -6704,6 +6781,19 @@ class UserAccessTests(TestCase):
                 entity="MoveOutSettlement",
             ).exists()
         )
+        tenant.refresh_from_db()
+        self.assertIsNotNone(tenant.portal_access_ended_at)
+        self.client.force_login(tenant_user)
+        self.assertEqual(
+            self.client.get("/api/v1/tenant/dashboard").status_code,
+            403,
+        )
+        statement = self.client.get(
+            f"/api/v1/tenant/move-out-settlements/{settlement_id}/statement"
+        )
+        self.assertEqual(statement.status_code, 200)
+        self.assertEqual(statement["Content-Type"], "application/pdf")
+        self.assertFalse(_has_role(tenant_user, TENANT_PORTAL_ROLE))
         for template in (
             "move_out_notice_submitted",
             "move_out_notice_updated",
@@ -6717,6 +6807,195 @@ class UserAccessTests(TestCase):
                 SMSDelivery.objects.filter(template_name=template).exists(),
                 f"Expected a queued SMS for {template}.",
             )
+
+    def test_move_out_tracker_and_evidence_retention_wait_for_shortfall_clearance(self):
+        tenant_user, tenant, tenancy = self.create_tenant_portal("94")
+        other_role = Group.objects.get(name=LANDLORD_PORTAL_ROLE)
+        tenant_user.groups.add(other_role)
+        staff = self.create_user(
+            email="moveout-retention-staff@example.com",
+            phone="254712345699",
+        )
+        now = timezone.now()
+        from users.tasks import (
+            _retention_cutoff_datetime,
+            purge_expired_move_out_inspection_evidence,
+        )
+
+        cutoff_at = _retention_cutoff_datetime(timezone.localtime(now))
+        completed_at = cutoff_at
+        move_out_date = timezone.localtime(completed_at).date()
+        tenancy.start_date = move_out_date - timedelta(days=90)
+        tenancy.end_date = move_out_date
+        tenancy.status = Tenancy.STATUS_ENDED
+        tenancy.save(update_fields=["start_date", "end_date", "status", "updated_at"])
+
+        notice = MoveOutNotice.objects.create(
+            tenancy=tenancy,
+            requested_by=tenant_user,
+            proposed_move_out_date=move_out_date,
+            status=MoveOutNotice.STATUS_ACCEPTED,
+            reviewed_by=staff,
+            reviewed_at=now,
+        )
+        inspection = PropertyInspection.objects.create(
+            property=tenancy.unit.property,
+            unit=tenancy.unit,
+            move_out_notice=notice,
+            title="Exit inspection",
+            inspection_type="move_out",
+            scheduled_for=completed_at,
+            responsible_staff=staff,
+            created_by=staff,
+            status=PropertyInspection.STATUS_COMPLETED,
+            actual_move_out_date=move_out_date,
+            completed_at=completed_at,
+        )
+        photo_key = f"inspections/move-out/{inspection.pk}/evidence.jpg"
+        inspection.photos = [{"storage_key": photo_key, "content_type": "image/jpeg"}]
+        inspection.save(update_fields=["photos"])
+        recent_inspection = PropertyInspection.objects.create(
+            property=tenancy.unit.property,
+            unit=tenancy.unit,
+            move_out_notice=notice,
+            title="Recent exit inspection",
+            inspection_type="move_out",
+            scheduled_for=completed_at + timedelta(days=1),
+            responsible_staff=staff,
+            created_by=staff,
+            status=PropertyInspection.STATUS_COMPLETED,
+            actual_move_out_date=move_out_date,
+            completed_at=completed_at + timedelta(microseconds=1),
+        )
+        recent_inspection.photos = [{
+            "storage_key": f"inspections/move-out/{recent_inspection.pk}/recent.jpg",
+            "content_type": "image/jpeg",
+        }]
+        recent_inspection.save(update_fields=["photos"])
+        settlement = MoveOutSettlement.objects.create(
+            tenancy=tenancy,
+            notice=notice,
+            exit_inspection=inspection,
+            actual_move_out_date=move_out_date,
+            deposit_balance=Decimal("0.00"),
+            shortfall_amount=Decimal("500.00"),
+            status=MoveOutSettlement.STATUS_PAID,
+            prepared_by=staff,
+            reviewed_by=staff,
+            reviewed_at=now,
+            payout_reference="RETENTION-SETTLEMENT-001",
+            payout_date=move_out_date,
+            payout_recorded_by=staff,
+        )
+        receivable = TenantExitReceivable.objects.create(
+            settlement=settlement,
+            tenant=tenant,
+            amount=Decimal("500.00"),
+            amount_collected=Decimal("250.00"),
+        )
+
+        self.client.force_login(tenant_user)
+        tracker = self.client.get("/api/v1/tenant/dashboard")
+        self.assertEqual(tracker.status_code, 200, tracker.content)
+        self.assertIsNone(tracker.json()["tenant"]["unit_code"])
+        self.assertEqual(
+            tracker.json()["move_out_settlements"][0]["shortfall_balance"],
+            "250.00",
+        )
+
+        with (
+            patch("users.tasks.delete_private_object") as delete_object,
+            patch("users.tasks.timezone.now", return_value=now),
+        ):
+            held = purge_expired_move_out_inspection_evidence.run()
+        self.assertEqual(held["held_inspections"], 1)
+        delete_object.assert_not_called()
+        inspection.refresh_from_db()
+        self.assertTrue(inspection.photos)
+
+        second_property = Property.objects.create(
+            branch=self.nairobi,
+            name="Second Retention Property",
+            property_type="Apartment",
+            location="Nairobi",
+        )
+        second_unit = Unit.objects.create(
+            property=second_property,
+            code="RETENTION-2",
+            unit_type="Studio",
+            status=Unit.STATUS_OCCUPIED,
+        )
+        second_tenancy = Tenancy.objects.create(
+            unit=second_unit,
+            tenant=tenant,
+            tenancy_type=Tenancy.TYPE_MONTH_TO_MONTH,
+            start_date=timezone.localdate(),
+            status=Tenancy.STATUS_ACTIVE,
+        )
+        finance = self.create_user(
+            email="moveout-retention-finance@example.com",
+            phone="254712345698",
+        )
+        finance.groups.add(Group.objects.get(name="Accountant"))
+        finance.profile.branches.add(self.nairobi)
+        collection_account = ChartOfAccount.objects.create(
+            agency=self.nairobi.agency,
+            code="RETENTION-ASSET",
+            name="Exit Shortfall Collections",
+            account_type=ChartOfAccount.TYPE_ASSET,
+            pot=LedgerPot.LANDLORD_TRUST,
+        )
+        self.client.force_login(finance)
+        collection = self.client.post(
+            f"/api/v1/accountant/workflows/shortfalls/{receivable.pk}/collections",
+            data={
+                "amount": "250.00",
+                "received_date": timezone.localdate().isoformat(),
+                "account_id": collection_account.pk,
+                "reference": "RETENTION-COLLECTION-001",
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(collection.status_code, 200, collection.content)
+        receivable.refresh_from_db()
+        self.assertEqual(receivable.amount_collected, receivable.amount)
+        from users.tenant_access import deactivate_tenant_portal_if_settled
+
+        self.assertFalse(deactivate_tenant_portal_if_settled(tenant.pk))
+        self.assertTrue(_has_role(tenant_user, TENANT_PORTAL_ROLE))
+        self.assertTrue(_has_role(tenant_user, LANDLORD_PORTAL_ROLE))
+
+        second_tenancy.status = Tenancy.STATUS_ENDED
+        second_tenancy.end_date = timezone.localdate()
+        second_tenancy.save(update_fields=["status", "end_date", "updated_at"])
+        self.assertTrue(deactivate_tenant_portal_if_settled(tenant.pk))
+        self.assertFalse(_has_role(tenant_user, TENANT_PORTAL_ROLE))
+        self.assertTrue(_has_role(tenant_user, LANDLORD_PORTAL_ROLE))
+        self.assertEqual(
+            self.client.get("/api/v1/tenant/dashboard").status_code,
+            403,
+        )
+
+        with (
+            patch("users.tasks.delete_private_object") as delete_object,
+            patch("users.tasks.timezone.now", return_value=now),
+        ):
+            purged = purge_expired_move_out_inspection_evidence.run()
+        self.assertEqual(purged["purged_inspections"], 1)
+        delete_object.assert_called_once_with(photo_key)
+        inspection.refresh_from_db()
+        self.assertEqual(inspection.photos, [])
+        recent_inspection.refresh_from_db()
+        self.assertTrue(recent_inspection.photos)
+
+        from users.views import _ensure_tenant_portal_account
+
+        tenant.refresh_from_db()
+        _ensure_tenant_portal_account(tenant)
+        tenant.refresh_from_db()
+        self.assertIsNone(tenant.portal_access_ended_at)
+        self.assertTrue(_has_role(tenant_user, TENANT_PORTAL_ROLE))
+        self.assertTrue(_has_role(tenant_user, LANDLORD_PORTAL_ROLE))
 
     def test_move_out_notice_and_settlement_require_scope_and_valid_inputs(self):
         tenant_user, _, tenancy = self.create_tenant_portal("92")
@@ -17041,8 +17320,8 @@ class WhatsAppBotTests(TestCase):
     def test_verification_links_tenant_only_after_registered_phone_sms_otp(
         self, queue_sms
     ):
-        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import UserProfile, WhatsAppContact
 
         tenant, _ = self._tenant_with_tenancy("77")
         tenant.portal_user.groups.add(
@@ -17079,8 +17358,8 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_landlord_whatsapp_access_is_blocked_and_portal_activation_is_explained(self):
-        from users.models import Landlord, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import Landlord, WhatsAppContact
 
         phone = "254700004321"
         Landlord.objects.create(
@@ -17098,8 +17377,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIn("portal", post.call_args.args[0]["text"]["body"])
 
     def test_greetings_do_not_count_as_verification_attempts(self):
-        from users.models import WhatsAppContact
         from users import whatsapp_bot
+        from users.models import WhatsAppContact
 
         wa_id = "254700008888"
         with patch.object(whatsapp_bot, "_post_message") as post:
@@ -17112,8 +17391,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIn("registered phone", post.call_args.args[0]["text"]["body"])
 
     def test_tenant_balance_flow_reports_outstanding_invoices(self):
-        from users.models import WhatsAppContact, ConversationState
         from users import whatsapp_bot
+        from users.models import ConversationState, WhatsAppContact
 
         tenant, tenancy = self._tenant_with_tenancy("55")
         invoice = Invoice.objects.create(
@@ -17143,8 +17422,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIn("18,200.00", body)
 
     def test_photo_maintenance_flow_creates_ticket_with_evidence(self):
-        from users.models import WhatsAppContact, ConversationState
         from users import whatsapp_bot
+        from users.models import ConversationState, WhatsAppContact
 
         tenant, tenancy = self._tenant_with_tenancy("33")
         contact = WhatsAppContact.objects.create(
@@ -17218,8 +17497,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIn("Keep the ticket number for reference.", confirmation)
 
     def test_photo_maintenance_confirmation_reports_when_no_photos_were_attached(self):
-        from users.models import WhatsAppContact, ConversationState
         from users import whatsapp_bot
+        from users.models import ConversationState, WhatsAppContact
 
         tenant, tenancy = self._tenant_with_tenancy("34")
         contact = WhatsAppContact.objects.create(
@@ -17252,8 +17531,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIn("• Issue: Hallway light is not working", confirmation)
 
     def test_cancel_abandons_draft_ticket_and_returns_to_menu(self):
-        from users.models import WhatsAppContact, ConversationState
         from users import whatsapp_bot
+        from users.models import ConversationState, WhatsAppContact
 
         tenant, tenancy = self._tenant_with_tenancy("44")
         contact = WhatsAppContact.objects.create(
@@ -17281,6 +17560,7 @@ class WhatsAppBotTests(TestCase):
         self.assertEqual(post.call_args.args[0]["type"], "interactive")
 
     def test_caretaker_completes_ticket_and_tenant_is_notified(self):
+        from users import whatsapp_bot
         from users.models import (
             ConversationState,
             PropertyCaretakerAssignment,
@@ -17288,7 +17568,6 @@ class WhatsAppBotTests(TestCase):
             WhatsAppContact,
             WhatsAppDelivery,
         )
-        from users import whatsapp_bot
 
         tenant, tenancy = self._tenant_with_tenancy("66")
         manager = self.user_model.objects.create_user(
@@ -17410,8 +17689,12 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_caretaker_selects_and_switches_whatsapp_property_for_occupancy(self):
-        from users.models import ConversationState, PropertyCaretakerAssignment, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import (
+            ConversationState,
+            PropertyCaretakerAssignment,
+            WhatsAppContact,
+        )
 
         _, tenancy = self._tenant_with_tenancy("88")
         _, other_tenancy = self._tenant_with_tenancy("89")
@@ -17546,6 +17829,7 @@ class WhatsAppBotTests(TestCase):
         self.assertEqual(state.active_property_id, second_property.pk)
 
     def test_caretaker_records_metered_water_readings_unit_by_unit_on_whatsapp(self):
+        from users import water_readings, whatsapp_bot
         from users.models import (
             ConversationState,
             MeterReading,
@@ -17554,7 +17838,6 @@ class WhatsAppBotTests(TestCase):
             UtilityConfiguration,
             WhatsAppContact,
         )
-        from users import whatsapp_bot, water_readings
 
         _, first_tenancy = self._tenant_with_tenancy("90")
         property_obj = first_tenancy.unit.property
@@ -17713,8 +17996,12 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_caretaker_submits_move_in_handover_through_whatsapp(self):
-        from users.models import ConversationState, PropertyCaretakerAssignment, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import (
+            ConversationState,
+            PropertyCaretakerAssignment,
+            WhatsAppContact,
+        )
         from users.views import _move_in_condition_requirements
 
         tenant, tenancy = self._tenant_with_tenancy("70")
@@ -18099,8 +18386,12 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_caretaker_completes_assigned_routine_inspection_through_whatsapp(self):
-        from users.models import ConversationState, PropertyCaretakerAssignment, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import (
+            ConversationState,
+            PropertyCaretakerAssignment,
+            WhatsAppContact,
+        )
 
         _, tenancy = self._tenant_with_tenancy("71")
         caretaker = self.user_model.objects.create_user(
@@ -18206,8 +18497,12 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_routine_inspection_without_checklist_requires_findings(self):
-        from users.models import ConversationState, PropertyCaretakerAssignment, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import (
+            ConversationState,
+            PropertyCaretakerAssignment,
+            WhatsAppContact,
+        )
 
         _, tenancy = self._tenant_with_tenancy("72")
         manager = self.user_model.objects.create_user(
@@ -18275,8 +18570,12 @@ class WhatsAppBotTests(TestCase):
         self.assertEqual(inspection.recommendations, "")
 
     def test_caretaker_cannot_update_another_caretakers_ticket(self):
-        from users.models import ConversationState, PropertyCaretakerAssignment, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import (
+            ConversationState,
+            PropertyCaretakerAssignment,
+            WhatsAppContact,
+        )
 
         tenant, tenancy = self._tenant_with_tenancy("67")
         manager = self.user_model.objects.create_user(
@@ -18363,12 +18662,12 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_caretaker_can_report_on_site_issue_through_whatsapp(self):
+        from users import whatsapp_bot
         from users.models import (
             ConversationState,
             PropertyCaretakerAssignment,
             WhatsAppContact,
         )
-        from users import whatsapp_bot
 
         _, tenancy = self._tenant_with_tenancy("68")
         caretaker = self.user_model.objects.create_user(
@@ -18439,8 +18738,8 @@ class WhatsAppBotTests(TestCase):
         )
 
     def test_switch_role_and_session_expiry_reset_to_entry(self):
-        from users.models import WhatsAppContact, ConversationState
         from users import whatsapp_bot
+        from users.models import ConversationState, WhatsAppContact
 
         tenant, _ = self._tenant_with_tenancy("88")
         caretaker_group = Group.objects.get_or_create(name="Caretaker")[0]
@@ -18488,8 +18787,8 @@ class WhatsAppBotTests(TestCase):
         self.assertEqual(len(buttons), 2)
 
     def test_cancel_returns_multi_role_contact_to_role_chooser(self):
-        from users.models import WhatsAppContact, ConversationState
         from users import whatsapp_bot
+        from users.models import ConversationState, WhatsAppContact
 
         tenant, _ = self._tenant_with_tenancy("99")
         tenant.portal_user.groups.add(Group.objects.get_or_create(name="Caretaker")[0])
@@ -18525,8 +18824,8 @@ class WhatsAppBotTests(TestCase):
 
     @patch("users.whatsapp_bot.queue_template_sms")
     def test_caretaker_only_staff_can_verify_but_other_staff_cannot(self, queue_sms):
-        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import UserProfile, WhatsAppContact
 
         caretaker = self.user_model.objects.create_user(
             username="solo-caretaker@example.com",
@@ -18578,8 +18877,8 @@ class WhatsAppBotTests(TestCase):
 
     @patch("users.whatsapp_bot.queue_template_sms")
     def test_whatsapp_identity_requires_otp_and_excludes_landlord_role(self, queue_sms):
-        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import UserProfile, WhatsAppContact
 
         tenant, _ = self._tenant_with_tenancy("11")
         portal_user = tenant.portal_user
@@ -18630,8 +18929,8 @@ class WhatsAppBotTests(TestCase):
 
     @patch("users.whatsapp_bot.queue_template_sms")
     def test_verification_normalizes_international_phone_format(self, queue_sms):
-        from users.models import UserProfile, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import UserProfile, WhatsAppContact
 
         tenant, _ = self._tenant_with_tenancy("44")
         tenant.portal_user.groups.add(
@@ -18656,8 +18955,8 @@ class WhatsAppBotTests(TestCase):
 
     @patch("users.whatsapp_bot.queue_template_sms")
     def test_unactivated_tenant_activates_via_registered_phone_and_sms_otp(self, queue_sms):
-        from users.models import TenantActivationChallenge, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import TenantActivationChallenge, WhatsAppContact
 
         tenant, tenancy = self._tenant_with_tenancy("99", portal=False)
         tenant.is_provisional = True
@@ -18692,8 +18991,8 @@ class WhatsAppBotTests(TestCase):
         self.assertIsNotNone(challenge.used_at)
 
     def test_landlord_is_directed_to_portal_for_whatsapp_access(self):
-        from users.models import Landlord, WhatsAppContact
         from users import whatsapp_bot
+        from users.models import Landlord, WhatsAppContact
 
         Landlord.objects.create(
             branch=self.branch,
@@ -18840,7 +19139,7 @@ class WhatsAppRentStkTests(TestCase):
             total=Decimal("20000.00"),
             status=Invoice.STATUS_ISSUED,
         )
-        from users.models import WhatsAppContact, ConversationState
+        from users.models import ConversationState, WhatsAppContact
 
         self.contact = WhatsAppContact.objects.create(
             wa_id="254700002211",
@@ -19232,6 +19531,7 @@ class WhatsAppRentStkTests(TestCase):
     )
     def test_whatsapp_payment_receipt_uses_mailpit_without_brevo(self):
         from django.core import mail
+
         from users import whatsapp_bot
 
         whatsapp_bot._send_payment_receipt_email(
@@ -19248,12 +19548,12 @@ class WhatsAppRentStkTests(TestCase):
         self.assertIn("#123b2c", mail.outbox[0].alternatives[0][0])
 
     def test_pay_flow_initiates_stk_and_callback_completes_tri_channel_receipt(self):
+        from users import whatsapp_bot
         from users.models import (
             RentStkRequest,
             SMSDelivery,
             WhatsAppDelivery,
         )
-        from users import whatsapp_bot
 
         with patch.object(whatsapp_bot, "_post_message") as post:
             with patch.object(
@@ -19572,8 +19872,8 @@ class WhatsAppRentStkTests(TestCase):
         self.assertEqual(summary["net_balance_due"], "17000.00")
 
     def test_success_callback_mismatch_is_not_recorded_as_a_payment(self):
-        from users.models import RentStkRequest
         from users import whatsapp_bot
+        from users.models import RentStkRequest
 
         request_row = RentStkRequest.objects.create(
             invoice=self.invoice,
@@ -19616,8 +19916,8 @@ class WhatsAppRentStkTests(TestCase):
         self.assertIn("do not retry", post.call_args.args[0]["text"]["body"])
 
     def test_failed_stk_callback_marks_request_and_notifies(self):
-        from users.models import RentStkRequest
         from users import whatsapp_bot
+        from users.models import RentStkRequest
 
         RentStkRequest.objects.create(
             invoice=self.invoice,
@@ -19702,7 +20002,7 @@ class WhatsAppLandlordTests(TestCase):
             amount=Decimal("45000.00"),
             status=MaintenanceQuotation.STATUS_SUBMITTED,
         )
-        from users.models import WhatsAppContact, ConversationState
+        from users.models import ConversationState, WhatsAppContact
 
         self.contact = WhatsAppContact.objects.create(
             wa_id="254700003322",

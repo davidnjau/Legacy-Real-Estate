@@ -6,15 +6,18 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db.models import Sum
 from django.test import TestCase
 from django.urls import reverse
 
+from users.financial_remittances import record_remittance_tax_liabilities
 from users.models import (
     Agency,
     AgencyMembership,
     AuditLog,
     Branch,
     InvoiceLine,
+    JournalEntry,
     Landlord,
     LandlordRemittance,
     MoveInPayment,
@@ -204,6 +207,10 @@ class AccountantTaxExportTests(TestCase):
         self.assertEqual(letting_fee["source_id"], allocation.pk)
         self.assertEqual(letting_fee["net_fee"], "1000.00")
         self.assertEqual(letting_fee["output_vat"], "160.00")
+        self.assertFalse(response.json()["vat_totals_match"])
+        self.vat_filing.taxable_amount = Decimal("2000.00")
+        self.vat_filing.tax_amount = Decimal("320.00")
+        self.vat_filing.save(update_fields=["taxable_amount", "tax_amount"])
 
         reference_response = self.client.post(
             reverse("accountant-tax-move-in-etims-reference", args=[allocation.pk]),
@@ -225,6 +232,119 @@ class AccountantTaxExportTests(TestCase):
         )
         self.assertEqual(vat_csv.status_code, 200)
         self.assertIn(b"ETIMS-LETTING-001", vat_csv.content)
+
+    @patch("users.accountant_tax_exports.timezone.localdate", return_value=date(2026, 11, 30))
+    @patch("users.accountant_tax_exports.upload_private_object")
+    def test_vat_payment_records_evidence_and_balanced_journals_for_move_in_vat(
+        self,
+        upload_private_object,
+        _today,
+    ):
+        unit = Unit.objects.create(
+            property=self.property,
+            code="TAX-PAYMENT-01",
+            unit_type="One bedroom",
+            status=Unit.STATUS_BOOKED,
+        )
+        settlement = MoveInSettlement.objects.create(
+            unit=unit,
+            tenant_name="VAT Payment Tenant",
+            tenant_email="vat-payment@example.test",
+            tenant_phone="254712345680",
+            expected_move_in_date=self.period_start,
+            move_in_letting_fee=Decimal("1000.00"),
+            total_required=Decimal("1000.00"),
+        )
+        payment = MoveInPayment.objects.create(
+            settlement=settlement,
+            amount=Decimal("1000.00"),
+            method=MoveInPayment.METHOD_MANUAL,
+            payment_date=self.period_start,
+            recorded_by=self.accountant,
+            status=MoveInPayment.STATUS_SUCCESS,
+        )
+        allocation = MoveInPaymentAllocation.objects.create(
+            payment=payment,
+            charge_category=InvoiceLine.CATEGORY_LETTING_FEE,
+            amount=Decimal("1000.00"),
+            description="Letting fee",
+            etims_invoice_reference="ETIMS-LETTING-PAYMENT-1",
+        )
+        self.line.etims_invoice_reference = "ETIMS-COMMISSION-PAYMENT-1"
+        self.line.save(update_fields=["etims_invoice_reference"])
+        self.vat_filing.taxable_amount = Decimal("2000.00")
+        self.vat_filing.tax_amount = Decimal("320.00")
+        self.vat_filing.save(update_fields=["taxable_amount", "tax_amount"])
+
+        filing_response = self.client.post(
+            reverse("accountant-tax-filing-evidence", args=[self.vat_filing.pk]),
+            {
+                "receipt_reference": "KRA-RETURN-320",
+                "evidence": SimpleUploadedFile(
+                    "return.pdf",
+                    b"%PDF-1.4 return",
+                    content_type="application/pdf",
+                ),
+            },
+        )
+        self.assertEqual(filing_response.status_code, 200)
+        invalid_payment_response = self.client.post(
+            reverse("accountant-tax-filing-payment", args=[self.vat_filing.pk]),
+            {
+                "payment_prn": "KRA-PRN-INVALID",
+                "payment_amount": "not-a-number",
+                "payment_date": "2026-11-15",
+            },
+        )
+        self.assertEqual(invalid_payment_response.status_code, 400)
+        record_remittance_tax_liabilities(
+            remittance=self.remittance,
+            recorded_by=self.accountant,
+        )
+
+        payment_response = self.client.post(
+            reverse("accountant-tax-filing-payment", args=[self.vat_filing.pk]),
+            {
+                "payment_prn": "KRA-PRN-320",
+                "payment_amount": "320.00",
+                "payment_date": "2026-11-15",
+                "payment_evidence": SimpleUploadedFile(
+                    "payment.pdf",
+                    b"%PDF-1.4 payment receipt",
+                    content_type="application/pdf",
+                ),
+            },
+        )
+
+        self.assertEqual(payment_response.status_code, 200, payment_response.content)
+        self.vat_filing.refresh_from_db()
+        self.assertEqual(self.vat_filing.payment_status, TaxFiling.PAYMENT_STATUS_PAID)
+        self.assertEqual(self.vat_filing.payment_prn, "KRA-PRN-320")
+        self.assertEqual(self.vat_filing.payment_amount, Decimal("320.00"))
+        self.assertEqual(self.vat_filing.payment_source_account.code, "1200")
+        self.assertTrue(self.vat_filing.payment_evidence_storage_key)
+        self.assertEqual(self.vat_filing.payment_journal.lines.aggregate(
+            debit=Sum("debit"),
+            credit=Sum("credit"),
+        )["debit"], Decimal("320.00"))
+        self.assertEqual(
+            self.vat_filing.payment_journal.lines.aggregate(
+                debit=Sum("debit"),
+                credit=Sum("credit"),
+            )["credit"],
+            Decimal("320.00"),
+        )
+        self.assertTrue(
+            JournalEntry.objects.filter(
+                agency=self.agency,
+                reference=f"TAX-FILING-{self.vat_filing.pk}-VAT-ACCRUAL",
+                lines__account__code="2320",
+                lines__credit=Decimal("160.00"),
+            ).exists()
+        )
+        self.assertEqual(allocation.etims_invoice_reference, "ETIMS-LETTING-PAYMENT-1")
+        self.assertTrue(AuditLog.objects.filter(action="tax_filing.payment_recorded").exists())
+        self.assertEqual(upload_private_object.call_count, 2)
 
     @patch("users.accountant_tax_exports.upload_private_object")
     def test_filing_requires_schedule_and_evidence_and_is_audited(self, upload_private_object):

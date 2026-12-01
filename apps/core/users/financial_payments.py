@@ -35,6 +35,11 @@ ACCOUNT_BY_CATEGORY = {
     InvoiceLine.CATEGORY_UTILITY_DEPOSIT: "2110",
     InvoiceLine.CATEGORY_LETTING_FEE: "2120",
 }
+CASH_ACCOUNT_BY_CREDIT_ACCOUNT = {
+    "2100": "1050",
+    "2110": "1050",
+    "2120": "1100",
+}
 
 
 def _line_category(line):
@@ -312,6 +317,30 @@ def post_tenant_payment_accounting(payment):
                 "memo": f"Tenant payment allocated to {category.replace('_', ' ')}",
             }
         )
+        cash_account_code = CASH_ACCOUNT_BY_CREDIT_ACCOUNT.get(account_code, "1000")
+        if cash_account_code != "1000":
+            journal_lines.extend(
+                [
+                    {
+                        "account": accounts[cash_account_code],
+                        "debit": amount,
+                        "credit": ZERO,
+                        "property": property_obj,
+                        "landlord": landlord,
+                        "tenancy": tenancy,
+                        "memo": f"Receipt allocated to {category.replace('_', ' ')}",
+                    },
+                    {
+                        "account": accounts["1000"],
+                        "debit": ZERO,
+                        "credit": amount,
+                        "property": property_obj,
+                        "landlord": landlord,
+                        "tenancy": tenancy,
+                        "memo": f"Transfer from landlord trust for {category.replace('_', ' ')}",
+                    },
+                ]
+            )
     return post_journal_entry(
         agency=agency,
         reference=f"TENANT-PAYMENT-{payment.pk}-ALLOCATION-{next_sequence}",

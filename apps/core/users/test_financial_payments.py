@@ -184,3 +184,52 @@ class TenantPaymentAccountingTests(TestCase):
             timezone.localtime(receipt_entry.effective_at).date(),
             payment.clearing_date,
         )
+
+    def test_deposit_allocation_moves_cash_from_landlord_to_deposit_trust(self):
+        deposit_invoice = Invoice.objects.create(
+            branch=self.invoice.branch,
+            tenancy=self.invoice.tenancy,
+            number="PL-INV-DEPOSIT",
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+            due_date=date(2026, 12, 1),
+            status=Invoice.STATUS_ISSUED,
+            total=Decimal("500.00"),
+        )
+        deposit_line = InvoiceLine.objects.create(
+            invoice=deposit_invoice,
+            charge_type="deposit",
+            charge_category=InvoiceLine.CATEGORY_SECURITY_DEPOSIT,
+            description="Security deposit",
+            amount=Decimal("500.00"),
+        )
+        payment = Payment.objects.create(
+            tenant=self.tenant,
+            amount=Decimal("500.00"),
+            reference="PL-PAY-DEPOSIT-001",
+            source=Payment.SOURCE_MPESA,
+            received_at=timezone.now(),
+            status=Payment.STATUS_ALLOCATED,
+            allocated_amount=Decimal("500.00"),
+        )
+        PaymentAllocation.objects.create(
+            payment=payment,
+            invoice=deposit_invoice,
+            invoice_line=deposit_line,
+            amount=Decimal("500.00"),
+        )
+
+        post_tenant_payment_accounting(payment)
+
+        allocation_entry = JournalEntry.objects.get(
+            origin_type="tenant_payment_allocation",
+            origin_id=str(payment.pk),
+        )
+        self.assertEqual(
+            allocation_entry.lines.get(account__code="1050").debit,
+            Decimal("500.00"),
+        )
+        self.assertEqual(
+            allocation_entry.lines.get(account__code="1000").credit,
+            Decimal("500.00"),
+        )

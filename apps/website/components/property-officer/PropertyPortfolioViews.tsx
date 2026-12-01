@@ -13,6 +13,17 @@ export type PropertyProfile = {
   address: string | null;
   branchName: string;
   landlordName: string | null;
+  taxClassification?: string | null;
+  agreement?: {
+    effectiveFrom: string;
+    effectiveTo: string | null;
+    commissionModel: string;
+    commissionRate: string | null;
+    fixedFee: string | null;
+    payoutDay: number | null;
+    mriEnabled: boolean;
+    mriMode: string | null;
+  } | null;
   unitCount: number;
   expectedUnitCount: number | null;
   rentDueDay?: number | null;
@@ -129,6 +140,17 @@ export function PropertyProfileCard({
       <div className="mt-5 grid gap-2 border-y border-slate-100 py-4 text-xs sm:grid-cols-2">
         <PropertyCardFact label="Branch" value={property.branchName || 'Branch'} />
         <PropertyCardFact label="Landlord" value={property.landlordName || 'Not assigned'} />
+        {property.taxClassification !== undefined && (
+          <PropertyCardFact label="Tax classification" value={label(property.taxClassification)} />
+        )}
+        {property.agreement !== undefined && (
+          <PropertyCardFact
+            label="Management agreement"
+            value={property.agreement
+              ? `${label(property.agreement.commissionModel)} commission · ${property.agreement.effectiveFrom}${property.agreement.effectiveTo ? ` to ${property.agreement.effectiveTo}` : ' onward'}`
+              : 'No active agreement'}
+          />
+        )}
         {property.rentDueDay != null && <PropertyCardFact label="Rent due" value={`Day ${property.rentDueDay} of each month`} />}
         <PropertyCardFact
           label="Unit inventory"
@@ -295,6 +317,37 @@ export function PropertyDetailView({
           <dl className="grid gap-3 sm:grid-cols-2">
             <PropertyDetailFact label="Branch" value={property.branchName} />
             <PropertyDetailFact label="Landlord" value={property.landlordName || 'Not assigned'} />
+            {property.taxClassification !== undefined && (
+              <PropertyDetailFact label="Tax classification" value={label(property.taxClassification)} />
+            )}
+            {property.agreement !== undefined && (
+              <PropertyDetailFact
+                label="Management agreement"
+                value={property.agreement
+                  ? `${label(property.agreement.commissionModel)} · ${property.agreement.effectiveFrom}${property.agreement.effectiveTo ? ` to ${property.agreement.effectiveTo}` : ' onward'}`
+                  : 'No active agreement'}
+              />
+            )}
+            {property.agreement && (
+              <>
+                <PropertyDetailFact
+                  label="Commission terms"
+                  value={property.agreement.commissionRate
+                    ? `${property.agreement.commissionRate}%`
+                    : property.agreement.fixedFee
+                      ? amount(property.agreement.fixedFee)
+                      : 'Not set'}
+                />
+                <PropertyDetailFact
+                  label="MRI treatment"
+                  value={property.agreement.mriMode
+                    ? label(property.agreement.mriMode)
+                    : property.agreement.mriEnabled
+                      ? 'Enabled by tax policy'
+                      : 'Not enabled'}
+                />
+              </>
+            )}
             <PropertyDetailFact label="Units" value={`${property.unitCount} recorded · ${property.expectedUnitCount ?? 'Not set'} expected`} />
             {property.rentDueDay != null && <PropertyDetailFact label="Rent due" value={`Day ${property.rentDueDay} of each month`} />}
           </dl>

@@ -105,6 +105,17 @@ type DirectorPropertyProfile = {
     address: string | null;
     branch: { id: number; name: string; town: string };
     landlord: { id: number; name: string } | null;
+    tax_classification: string | null;
+    agreement: {
+      effective_from: string;
+      effective_to: string | null;
+      commission_model: string;
+      commission_rate: string | null;
+      fixed_fee: string | null;
+      payout_day: number | null;
+      mri_enabled: boolean;
+      mri_mode: string | null;
+    } | null;
     unit_count: number;
     expected_unit_count: number | null;
     rent_due_day: number;
@@ -192,6 +203,9 @@ type FinancialData = {
     gross_rent_expected: string;
     agency_commission_revenue: string;
     agency_net_operating_profit: string;
+    vat_due: string;
+    mri_withheld: string;
+    mri_self_filed: string;
     arrears: string;
     move_in_invoiced: string;
     move_out_refund_issued: string;
@@ -202,6 +216,7 @@ type FinancialData = {
     agency_income: string;
     landlord_trust: string;
     deposit_trust: string;
+    tenant_deposit_liability: string;
     scope: 'agency';
   };
   profit_scope: 'agency' | 'branch';
@@ -251,6 +266,19 @@ function normalizeDirectorProperty(
     address: property.address,
     branchName: property.branch?.name || '',
     landlordName: property.landlord?.name || null,
+    taxClassification: property.tax_classification,
+    agreement: property.agreement
+      ? {
+        effectiveFrom: property.agreement.effective_from,
+        effectiveTo: property.agreement.effective_to,
+        commissionModel: property.agreement.commission_model,
+        commissionRate: property.agreement.commission_rate,
+        fixedFee: property.agreement.fixed_fee,
+        payoutDay: property.agreement.payout_day,
+        mriEnabled: property.agreement.mri_enabled,
+        mriMode: property.agreement.mri_mode,
+      }
+      : null,
     unitCount,
     expectedUnitCount: property.expected_unit_count,
     rentDueDay: property.rent_due_day,
@@ -746,11 +774,16 @@ function FinancialsSection({
         <Metric label="Landlord payouts disbursed" value={formatCurrency(summary.paid_payouts)} />
         <Metric label="Active portfolio arrears" value={formatCurrency(summary.arrears)} />
       </div>
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Metric label="VAT due for selected period" value={formatCurrency(summary.vat_due)} />
+        <Metric label="MRI withheld by agency" value={formatCurrency(summary.mri_withheld)} />
+        <Metric label="MRI self-filed by landlords" value={formatCurrency(summary.mri_self_filed)} />
+      </div>
       <section className="space-y-3">
         <div>
           <h2 className="text-base font-bold text-slate-900">Three-Pot solvency</h2>
           <p className="mt-1 text-xs text-slate-500">
-            Current posted cash-ledger balances for the whole agency; cash pots are not allocated by branch.
+            Posted cash-ledger balances for the whole agency, not revenue for the selected month. A zero means no qualifying cash-clearing balance has been posted to that pot; it does not mean the agency had no collections.
           </p>
         </div>
         {!potBalances ? (
@@ -758,15 +791,21 @@ function FinancialsSection({
             Cash-pot balances are missing from the Director API response. Restart or rebuild the core API service so it serves the current ledger-balance response.
           </p>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[
-              ['Pot 1 · Agency operating income', potBalances.agency_income],
+              ['Pot 1 · Agency operating cash', potBalances.agency_income],
               ['Pot 2 · Landlord trust funds', potBalances.landlord_trust],
-              ['Pot 3 · Tenant deposits held in trust', potBalances.deposit_trust],
+              ['Pot 3 · Tenant deposit trust cash', potBalances.deposit_trust],
+              ['Tenant deposits recorded (subledger)', potBalances.tenant_deposit_liability],
             ].map(([label, amount]) => (
               <Metric key={label} label={label} value={formatCurrency(amount)} />
             ))}
           </div>
+        )}
+        {potBalances && Number(potBalances.tenant_deposit_liability) > Number(potBalances.deposit_trust) && (
+          <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+            Tenant deposit balances exceed the posted Pot 3 cash balance. Review deposit receipts and their cash-pot journal postings before treating the subledger amount as cash held.
+          </p>
         )}
       </section>
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white">

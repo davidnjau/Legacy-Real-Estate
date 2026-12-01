@@ -12,8 +12,15 @@ type Filing = {
   status: string;
   receipt_reference: string;
   filed_at: string | null;
+  payment_status: string;
+  payment_prn: string;
+  payment_amount: string | null;
+  payment_date: string | null;
+  payment_source_account: string | null;
+  payment_recorded_at: string | null;
   filed_by: string | null;
   has_evidence: boolean;
+  has_payment_evidence: boolean;
 };
 
 type MriRow = {
@@ -48,6 +55,8 @@ type TaxExportData = {
   vat_filing_id: number | null;
   missing_kra_pin_count: number;
   missing_etims_reference_count: number;
+  mri_totals_match: boolean;
+  vat_totals_match: boolean;
 };
 
 const money = new Intl.NumberFormat('en-KE', {
@@ -120,6 +129,27 @@ export default function TaxExportsPanel() {
       form.reset();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Filing evidence could not be recorded.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function submitPayment(event: React.FormEvent<HTMLFormElement>, filing: Filing) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setBusyAction(`payment-${filing.id}`);
+    setError(null);
+    setFeedback(null);
+    try {
+      const response = await fetch(`/api/accountant/tax-exports/filings/${filing.id}/payment`, {
+        method: 'POST',
+        body: new FormData(form),
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+      setFeedback(`${filing.tax_type.replaceAll('_', ' ')} payment recorded in the ledger.`);
+      form.reset();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Tax payment could not be recorded.');
     } finally {
       setBusyAction(null);
     }
@@ -209,9 +239,11 @@ export default function TaxExportsPanel() {
             disabled={
               data.missing_kra_pin_count > 0
               || data.mri_schedule.length === 0
+              || !data.mri_totals_match
             }
             busyAction={busyAction}
             onSubmit={submitEvidence}
+            onPayment={submitPayment}
           />
 
           <div className="overflow-hidden rounded-xl border border-slate-200">
@@ -222,9 +254,9 @@ export default function TaxExportsPanel() {
               </div>
               <a
                 href={`/api/accountant/tax-exports?period=${encodeURIComponent(period)}&format=mri_csv`}
-                aria-disabled={data.mri_schedule.length === 0 || data.missing_kra_pin_count > 0}
+                aria-disabled={data.mri_schedule.length === 0 || data.missing_kra_pin_count > 0 || !data.mri_totals_match}
                 className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold ${
-                  data.mri_schedule.length === 0 || data.missing_kra_pin_count > 0
+                  data.mri_schedule.length === 0 || data.missing_kra_pin_count > 0 || !data.mri_totals_match
                     ? 'pointer-events-none bg-slate-200 text-slate-500'
                     : 'bg-emerald-800 text-white hover:bg-emerald-900'
                 }`}
@@ -274,9 +306,11 @@ export default function TaxExportsPanel() {
             disabled={
               data.missing_etims_reference_count > 0
               || data.vat_schedule.length === 0
+              || !data.vat_totals_match
             }
             busyAction={busyAction}
             onSubmit={submitEvidence}
+            onPayment={submitPayment}
           />
 
           <div className="overflow-hidden rounded-xl border border-slate-200">
@@ -290,9 +324,9 @@ export default function TaxExportsPanel() {
               </div>
               <a
                 href={`/api/accountant/tax-exports?period=${encodeURIComponent(period)}&format=vat_csv`}
-                aria-disabled={data.vat_schedule.length === 0 || data.missing_etims_reference_count > 0}
+                aria-disabled={data.vat_schedule.length === 0 || data.missing_etims_reference_count > 0 || !data.vat_totals_match}
                 className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold ${
-                  data.vat_schedule.length === 0 || data.missing_etims_reference_count > 0
+                  data.vat_schedule.length === 0 || data.missing_etims_reference_count > 0 || !data.vat_totals_match
                     ? 'pointer-events-none bg-slate-200 text-slate-500'
                     : 'bg-emerald-800 text-white hover:bg-emerald-900'
                 }`}
@@ -365,18 +399,35 @@ export default function TaxExportsPanel() {
                     {filing.tax_type === 'mri_self_filed'
                       ? 'Landlord self-files'
                       : filing.status === 'filed'
-                        ? 'Filed & paid'
+                        ? filing.payment_status === 'paid'
+                          ? 'Filed & paid'
+                          : Number(filing.tax_amount) === 0
+                            ? 'Filed · no payment due'
+                            : 'Filed · payment not recorded'
                         : 'Ready to file'} · Due {filing.due_date}
                   </p>
                   {filing.status === 'filed' && (
                     <>
-                      <p className="mt-1 text-xs text-slate-600">Receipt: {filing.receipt_reference}</p>
+                      <p className="mt-1 text-xs text-slate-600">Return reference: {filing.receipt_reference}</p>
                       <a
                         href={`/api/accountant/tax-exports/filings/${filing.id}/evidence/download`}
                         className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-emerald-800 underline"
                       >
-                        Download proof
+                        Download return proof
                       </a>
+                      {filing.payment_status === 'paid' && filing.has_payment_evidence && (
+                        <a
+                          href={`/api/accountant/tax-exports/filings/${filing.id}/evidence/download?document=payment`}
+                          className="ml-3 mt-2 inline-flex items-center gap-1 text-xs font-semibold text-emerald-800 underline"
+                        >
+                          Download payment proof
+                        </a>
+                      )}
+                      {filing.payment_status === 'paid' && (
+                        <p className="mt-1 text-xs text-slate-600">
+                          PRN {filing.payment_prn} · KES {filing.payment_amount} · paid {filing.payment_date}
+                        </p>
+                      )}
                     </>
                   )}
                 </div>
@@ -400,6 +451,7 @@ function TaxFilingCard({
   disabled,
   busyAction,
   onSubmit,
+  onPayment,
 }: {
   title: string;
   filing: Filing | undefined;
@@ -408,6 +460,7 @@ function TaxFilingCard({
   disabled: boolean;
   busyAction: string | null;
   onSubmit: (event: React.FormEvent<HTMLFormElement>, filing: Filing) => void;
+  onPayment: (event: React.FormEvent<HTMLFormElement>, filing: Filing) => void;
 }) {
   if (!filing) {
     return (
@@ -460,14 +513,43 @@ function TaxFilingCard({
         )}
       </div>
       {filing.status === 'filed' ? (
-        <p className="mt-3 flex items-center gap-2 text-sm font-semibold text-emerald-800">
-          <CheckCircle2 size={16} /> Filed & paid · {filing.receipt_reference}
-        </p>
+        filing.payment_status === 'paid' ? (
+          <p className="mt-3 flex items-center gap-2 text-sm font-semibold text-emerald-800">
+            <CheckCircle2 size={16} /> Filed and payment recorded · {filing.payment_prn}
+          </p>
+        ) : Number(filing.tax_amount) === 0 ? (
+          <p className="mt-3 text-sm font-semibold text-slate-600">Return filed; no tax payment is due.</p>
+        ) : (
+          <form onSubmit={(event) => onPayment(event, filing)} className="mt-4 flex flex-wrap items-end gap-3">
+            <label className="text-xs font-semibold text-slate-600">
+              KRA PRN
+              <input name="payment_prn" required maxLength={100} className="mt-1 block rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </label>
+            <label className="text-xs font-semibold text-slate-600">
+              Amount paid (KES)
+              <input name="payment_amount" type="number" min="0.01" step="0.01" required defaultValue={filing.tax_amount} className="mt-1 block w-36 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </label>
+            <label className="text-xs font-semibold text-slate-600">
+              Payment date
+              <input name="payment_date" type="date" required className="mt-1 block rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </label>
+            <label className="text-xs font-semibold text-slate-600">
+              Payment evidence (PDF/JPEG/PNG, max 10 MB)
+              <input name="payment_evidence" type="file" accept="application/pdf,image/jpeg,image/png" required className="mt-1 block max-w-xs text-xs" />
+            </label>
+            <p className="w-full text-xs text-slate-500">
+              Source ledger account: {filing.tax_type === 'mri_withheld' ? '1000 · Landlord trust cash clearing' : '1200 · Agency tax cash clearing'}.
+            </p>
+            <button type="submit" disabled={disabled || busyAction === `payment-${filing.id}`} className="inline-flex items-center gap-2 rounded-lg bg-emerald-800 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-900 disabled:opacity-50">
+              <CheckCircle2 size={14} /> Record payment
+            </button>
+          </form>
+        )
       ) : (
         <form onSubmit={(event) => onSubmit(event, filing)} className="mt-4 flex flex-wrap items-end gap-3">
           <input type="hidden" name="agency_id" value="" />
           <label className="text-xs font-semibold text-slate-600">
-            KRA receipt reference
+            KRA return acknowledgment / receipt reference
             <input
               name="receipt_reference"
               required
@@ -476,7 +558,7 @@ function TaxFilingCard({
             />
           </label>
           <label className="text-xs font-semibold text-slate-600">
-            Filing evidence (PDF/JPEG/PNG, max 10 MB)
+            KRA return acknowledgment (PDF/JPEG/PNG, max 10 MB)
             <input
               name="evidence"
               type="file"

@@ -111,9 +111,26 @@ type MonthlyLedgerRow = {
   status: string;
   payments: LedgerPayment[];
 };
+type MonthlyInvoiceRecord = {
+  id: number;
+  invoice_number: string;
+  property_id: number;
+  property_name: string;
+  branch_name: string;
+  unit_code: string;
+  tenant_name: string;
+  period_start: string;
+  due_date: string;
+  total: string;
+  paid: string;
+  waived: string;
+  balance: string;
+  status: string;
+};
 type MoveInLedgerRow = {
   id: number;
   invoice_number: string;
+  property_id: number;
   property_name: string;
   unit_code: string;
   tenant_name: string;
@@ -129,6 +146,8 @@ type MoveInLedgerRow = {
 type MoveOutLedgerRow = {
   id: number;
   number: string;
+  issued_at: string;
+  property_id: number;
   property_name: string;
   unit_code: string;
   tenant_name: string;
@@ -142,7 +161,9 @@ type OperationalLedger = {
   month: string;
   summary: Record<string, string | number>;
   ledger: Array<MonthlyLedgerRow | MoveInLedgerRow | MoveOutLedgerRow>;
+  invoice_records?: MonthlyInvoiceRecord[];
 };
+type FilterableLedgerRow = MonthlyInvoiceRecord | MoveInLedgerRow | MoveOutLedgerRow;
 type StatementRow = {
   id: number;
   row_number: number;
@@ -296,14 +317,32 @@ export default function AccountantWorkflowDesk({
   const [reconciliationPanel, setReconciliationPanel] = useState<'ledger' | 'payments' | 'bank' | 'cash'>('ledger');
   const [ledgerType, setLedgerType] = useState<'monthly' | 'move-in' | 'move-out'>('monthly');
   const [ledgerMonth, setLedgerMonth] = useState(() => today().slice(0, 7));
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [ledgerProperty, setLedgerProperty] = useState('');
+  const [ledgerStatus, setLedgerStatus] = useState('');
+  const [ledgerMinAmount, setLedgerMinAmount] = useState('');
+  const [ledgerMaxAmount, setLedgerMaxAmount] = useState('');
   const [operationalLedger, setOperationalLedger] = useState<OperationalLedger | null>(null);
   const [ledgerLoading, setLedgerLoading] = useState(false);
   const [ledgerError, setLedgerError] = useState<string | null>(null);
   const [remittanceMonth, setRemittanceMonth] = useState(previousMonth);
   const [remittanceBranch, setRemittanceBranch] = useState('all');
+  const [remittanceLandlord, setRemittanceLandlord] = useState('');
+  const [remittanceStatus, setRemittanceStatus] = useState('');
+  const [remittanceSearch, setRemittanceSearch] = useState('');
+  const [remittanceMinNet, setRemittanceMinNet] = useState('');
+  const [remittanceMaxNet, setRemittanceMaxNet] = useState('');
   const [payments, setPayments] = useState<Payment[]>([]);
   const [properties, setProperties] = useState<PropertyOption[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [expenseSearch, setExpenseSearch] = useState('');
+  const [expenseProperty, setExpenseProperty] = useState('');
+  const [expenseCategory, setExpenseCategory] = useState('');
+  const [expenseStatus, setExpenseStatus] = useState('');
+  const [expenseFrom, setExpenseFrom] = useState('');
+  const [expenseTo, setExpenseTo] = useState('');
+  const [expenseMinAmount, setExpenseMinAmount] = useState('');
+  const [expenseMaxAmount, setExpenseMaxAmount] = useState('');
   const [remittances, setRemittances] = useState<Remittance[]>([]);
   const [landlords, setLandlords] = useState<PropertyOption[]>([]);
   const [currentUserId, setCurrentUserId] = useState<number | null>(null);
@@ -661,8 +700,68 @@ export default function AccountantWorkflowDesk({
   const filteredRemittances = remittances.filter(
     (remittance) =>
       remittance.period_start.startsWith(remittanceMonth) &&
-      (remittanceBranch === 'all' || String(remittance.branch_id) === remittanceBranch),
+      (remittanceBranch === 'all' || String(remittance.branch_id) === remittanceBranch) &&
+      (!remittanceLandlord || String(remittance.landlord.id) === remittanceLandlord) &&
+      (!remittanceStatus || remittance.status === remittanceStatus) &&
+      (!remittanceMinNet || Number(remittance.summary.net_payout || 0) >= Number(remittanceMinNet)) &&
+      (!remittanceMaxNet || Number(remittance.summary.net_payout || 0) <= Number(remittanceMaxNet)) &&
+      (!remittanceSearch.trim() || [
+        remittance.landlord.name,
+        remittance.branch_name,
+        remittance.status,
+        remittance.payout_reference || '',
+        String(remittance.id),
+      ].some((value) => value.toLocaleLowerCase().includes(remittanceSearch.trim().toLocaleLowerCase()))),
   );
+  const filteredExpenses = expenses.filter((expense) => {
+    const propertyName = properties.find((item) => item.id === expense.property_id)?.name || '';
+    const search = expenseSearch.trim().toLocaleLowerCase();
+    return (
+      (!search || `${expense.description} ${expense.category} ${propertyName} ${expense.payment_reference || ''}`.toLocaleLowerCase().includes(search)) &&
+      (!expenseProperty || String(expense.property_id) === expenseProperty) &&
+      (!expenseCategory || expense.category === expenseCategory) &&
+      (!expenseStatus || expense.status === expenseStatus) &&
+      (!expenseFrom || expense.effective_from >= expenseFrom) &&
+      (!expenseTo || expense.effective_from <= expenseTo) &&
+      (!expenseMinAmount || Number(expense.amount) >= Number(expenseMinAmount)) &&
+      (!expenseMaxAmount || Number(expense.amount) <= Number(expenseMaxAmount))
+    );
+  });
+  const ledgerRows: FilterableLedgerRow[] = !operationalLedger
+    ? []
+    : ledgerType === 'monthly'
+      ? operationalLedger.invoice_records ?? []
+      : ledgerType === 'move-in'
+       ? operationalLedger.ledger.filter(
+         (entry): entry is MoveInLedgerRow => 'invoice_number' in entry,
+       )
+       : operationalLedger.ledger.filter(
+         (entry): entry is MoveOutLedgerRow => 'number' in entry,
+       );
+  const ledgerStatuses = Array.from(new Set(ledgerRows.map((row) =>
+    'payment_status' in row ? row.payment_status : row.status,
+  ))).sort();
+  const ledgerProperties = Array.from(
+    new Map(ledgerRows.map((row) => [row.property_id, row.property_name])),
+    ([id, name]) => ({ id, name }),
+  ).sort((left, right) => left.name.localeCompare(right.name));
+  const filteredLedgerRows = ledgerRows.filter((row) => {
+    const invoiceNumber = 'invoice_number' in row ? row.invoice_number : row.number;
+    const status = 'payment_status' in row ? row.payment_status : row.status;
+    const amount = 'total' in row
+      ? Number(row.total)
+      : 'rent_and_utilities' in row
+        ? Number(row.rent_and_utilities) + Number(row.security_deposit) + Number(row.utility_deposits)
+        : Number(row.refund_amount);
+    const search = ledgerSearch.trim().toLocaleLowerCase();
+    return (
+      (!search || `${invoiceNumber} ${row.tenant_name} ${row.property_name} ${row.unit_code}`.toLocaleLowerCase().includes(search)) &&
+      (!ledgerProperty || String(row.property_id) === ledgerProperty) &&
+      (!ledgerStatus || status === ledgerStatus) &&
+      (!ledgerMinAmount || amount >= Number(ledgerMinAmount)) &&
+      (!ledgerMaxAmount || amount <= Number(ledgerMaxAmount))
+    );
+  });
   const remittanceTotals = filteredRemittances.reduce(
     (totals, remittance) => {
       const summary = remittance.summary || {};
@@ -846,11 +945,41 @@ export default function AccountantWorkflowDesk({
                     key={type}
                     type="button"
                     className={ledgerType === type ? buttonClass : secondaryButtonClass}
-                    onClick={() => setLedgerType(type)}
+                    onClick={() => {
+                      setLedgerType(type);
+                      setLedgerSearch('');
+                      setLedgerProperty('');
+                      setLedgerStatus('');
+                      setLedgerMinAmount('');
+                      setLedgerMaxAmount('');
+                    }}
                   >
                     {label} ledger
                   </button>
                 ))}
+              </div>
+              <div className="grid gap-3 border-b border-slate-100 p-4 sm:grid-cols-2 lg:grid-cols-5">
+                <Field label="Search invoice, tenant, property, or unit">
+                  <input className={inputClass} value={ledgerSearch} onChange={(event) => setLedgerSearch(event.target.value)} />
+                </Field>
+                <Field label="Property">
+                  <select className={inputClass} value={ledgerProperty} onChange={(event) => setLedgerProperty(event.target.value)}>
+                    <option value="">All properties</option>
+                    {ledgerProperties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+                  </select>
+                </Field>
+                <Field label="Status">
+                  <select className={inputClass} value={ledgerStatus} onChange={(event) => setLedgerStatus(event.target.value)}>
+                    <option value="">All statuses</option>
+                    {ledgerStatuses.map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}
+                  </select>
+                </Field>
+                <Field label="Minimum amount">
+                  <input className={inputClass} type="number" min="0" step="0.01" value={ledgerMinAmount} onChange={(event) => setLedgerMinAmount(event.target.value)} />
+                </Field>
+                <Field label="Maximum amount">
+                  <input className={inputClass} type="number" min="0" step="0.01" value={ledgerMaxAmount} onChange={(event) => setLedgerMaxAmount(event.target.value)} />
+                </Field>
               </div>
               {ledgerLoading ? (
                 <div className="flex items-center gap-2 p-5 text-sm text-slate-500"><LoaderCircle size={16} className="animate-spin" /> Loading ledger…</div>
@@ -860,66 +989,67 @@ export default function AccountantWorkflowDesk({
                 <>
                   <div className="grid gap-2 border-b border-slate-100 p-4 sm:grid-cols-2 lg:grid-cols-4">
                     {Object.entries(operationalLedger.summary).map(([label, value]) => {
+                      const countLabels: Record<string, string> = {
+                        records: 'Records',
+                        cleared: 'Cleared records',
+                        partial: 'Partially paid records',
+                        unpaid: 'Unpaid records',
+                      };
+                      const countLabel = countLabels[label];
                       const numeric = Number(value);
-                      const formatted = Number.isFinite(numeric) && label !== 'records' && !label.endsWith('_count')
+                      const formatted = countLabel === undefined && Number.isFinite(numeric)
                         ? money.format(numeric)
                         : String(value);
                       return (
                         <div key={label} className="rounded-lg bg-slate-50 p-3">
-                          <span className="block text-xs capitalize text-slate-500">{label.replaceAll('_', ' ')}</span>
+                          <span className="block text-xs text-slate-500">
+                            {countLabel || label.replaceAll('_', ' ')}
+                          </span>
                           <strong>{formatted}</strong>
                         </div>
                       );
                     })}
                   </div>
-                  {operationalLedger.ledger.length === 0 ? (
-                    <EmptyState>No records are available for this ledger month.</EmptyState>
+                  {ledgerRows.length === 0 ? (
+                    <EmptyState>No invoice records are available for this ledger month.</EmptyState>
+                  ) : filteredLedgerRows.length === 0 ? (
+                    <EmptyState>No invoice records match these filters.</EmptyState>
                   ) : (
-                    <div className="divide-y divide-slate-100">
-                      {operationalLedger.ledger.map((entry, index) => {
-                        if (ledgerType === 'monthly') {
-                          const row = entry as MonthlyLedgerRow;
-                          return (
-                            <article key={`${row.tenancy_id}-${index}`} className="space-y-2 p-4">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div><strong>{row.tenant_name}</strong><p className="text-xs text-slate-500">{row.property_name} · {row.unit_code} · {row.branch_name}</p></div>
-                                <StatusBadge status={row.status} />
-                              </div>
-                              <p className="text-xs text-slate-600">Invoices: {row.invoice_numbers.join(', ') || '—'} · Expected {money.format(Number(row.expected))} · Paid {money.format(Number(row.paid))} · Remaining {money.format(Number(row.remaining))}</p>
-                              {row.payments.length > 0 && <p className="text-xs text-slate-500">Payments: {row.payments.map((payment) => `${payment.reference} (${money.format(Number(payment.amount))})`).join(' · ')}</p>}
-                            </article>
-                          );
-                        }
-                        if (ledgerType === 'move-in') {
-                          const row = entry as MoveInLedgerRow;
-                          return (
-                            <article key={`${row.id}-${index}`} className="space-y-2 p-4">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div><strong>{row.tenant_name}</strong><p className="text-xs text-slate-500">{row.property_name} · {row.unit_code} · Invoice {row.invoice_number} · {row.period_start}</p></div>
-                                <StatusBadge status={row.payment_status} />
-                              </div>
-                              <p className="text-xs text-slate-600">Rent/utilities {money.format(Number(row.rent_and_utilities))} · Security deposit {money.format(Number(row.security_deposit))} · Utility deposits {money.format(Number(row.utility_deposits))} · Paid {money.format(Number(row.paid))} · Balance {money.format(Number(row.balance))}</p>
-                              {row.payments.length > 0 && (
-                                <ul className="space-y-1 text-xs text-slate-500">
-                                  {row.payments.map((payment) => (
-                                    <li key={payment.id} className="flex flex-wrap items-center gap-2">
-                                      <span>{payment.reference} · {money.format(Number(payment.amount))} · {new Date(payment.received_at).toLocaleDateString()}</span>
-                                      <a className="font-semibold text-emerald-800 underline" href={`/api/accountant/workflows/payments/${payment.id}/receipt`}>Download receipt</a>
-                                    </li>
-                                  ))}
-                                </ul>
-                              )}
-                            </article>
-                          );
-                        }
-                        const row = entry as MoveOutLedgerRow;
-                        return (
-                          <article key={`${row.id}-${index}`} className="flex flex-wrap items-center justify-between gap-3 p-4">
-                            <div><strong>{row.tenant_name}</strong><p className="text-xs text-slate-500">{row.property_name} · {row.unit_code} · Refund {row.number} · {row.payout_reference ? `Paid ${row.payout_date} · Ref ${row.payout_reference}` : 'Payout not recorded'}</p></div>
-                            <div className="flex items-center gap-3"><StatusBadge status={row.status} /><strong>{money.format(Number(row.refund_amount))}</strong></div>
-                          </article>
-                        );
-                      })}
+                    <div className="overflow-x-auto">
+                      <p className="px-4 py-2 text-xs text-slate-500">Showing {filteredLedgerRows.length} of {ledgerRows.length} records for {operationalLedger.month}.</p>
+                      {ledgerType === 'monthly' && (
+                        <table className="w-full min-w-[1050px] text-left text-sm">
+                          <thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Invoice</th><th className="px-3 py-2">Tenant</th><th className="px-3 py-2">Property / unit</th><th className="px-3 py-2">Period / due</th><th className="px-3 py-2">Invoiced</th><th className="px-3 py-2">Paid</th><th className="px-3 py-2">Waived</th><th className="px-3 py-2">Balance</th><th className="px-3 py-2">Status</th></tr></thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {filteredLedgerRows.map((entry) => {
+                              if (!('total' in entry)) return null;
+                              return <tr key={entry.id}><td className="px-3 py-3 font-mono font-semibold">{entry.invoice_number}</td><td className="px-3 py-3">{entry.tenant_name}</td><td className="px-3 py-3">{entry.property_name}<p className="text-xs text-slate-500">{entry.unit_code} · {entry.branch_name}</p></td><td className="px-3 py-3">{entry.period_start}<p className="text-xs text-slate-500">Due {entry.due_date}</p></td><td className="px-3 py-3">{money.format(Number(entry.total))}</td><td className="px-3 py-3">{money.format(Number(entry.paid))}</td><td className="px-3 py-3">{money.format(Number(entry.waived))}</td><td className="px-3 py-3 font-semibold">{money.format(Number(entry.balance))}</td><td className="px-3 py-3"><StatusBadge status={entry.status} /></td></tr>;
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                      {ledgerType === 'move-in' && (
+                        <table className="w-full min-w-[1150px] text-left text-sm">
+                          <thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Invoice</th><th className="px-3 py-2">Tenant</th><th className="px-3 py-2">Property / unit</th><th className="px-3 py-2">Rent & utilities</th><th className="px-3 py-2">Security deposit</th><th className="px-3 py-2">Utility deposits</th><th className="px-3 py-2">Paid</th><th className="px-3 py-2">Balance</th><th className="px-3 py-2">Status</th></tr></thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {filteredLedgerRows.map((entry) => {
+                              if (!('payment_status' in entry)) return null;
+                              return <tr key={entry.id}><td className="px-3 py-3 font-mono font-semibold">{entry.invoice_number}<p className="text-xs font-sans text-slate-500">{entry.period_start}</p></td><td className="px-3 py-3">{entry.tenant_name}</td><td className="px-3 py-3">{entry.property_name}<p className="text-xs text-slate-500">{entry.unit_code}</p></td><td className="px-3 py-3">{money.format(Number(entry.rent_and_utilities))}</td><td className="px-3 py-3">{money.format(Number(entry.security_deposit))}</td><td className="px-3 py-3">{money.format(Number(entry.utility_deposits))}</td><td className="px-3 py-3">{money.format(Number(entry.paid))}</td><td className="px-3 py-3 font-semibold">{money.format(Number(entry.balance))}</td><td className="px-3 py-3"><StatusBadge status={entry.payment_status} />{entry.payments.map((payment) => <a key={`${entry.id}-${payment.id}`} className="mt-1 block text-xs text-emerald-800 underline" href={`/api/accountant/workflows/payments/${payment.id}/receipt`}>Receipt {payment.reference}</a>)}</td></tr>;
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                      {ledgerType === 'move-out' && (
+                        <table className="w-full min-w-[1000px] text-left text-sm">
+                          <thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Refund invoice</th><th className="px-3 py-2">Tenant</th><th className="px-3 py-2">Property / unit</th><th className="px-3 py-2">Issued</th><th className="px-3 py-2">Refund</th><th className="px-3 py-2">Deposit deduction</th><th className="px-3 py-2">Payout</th><th className="px-3 py-2">Status</th></tr></thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {filteredLedgerRows.map((entry) => {
+                              if (!('refund_amount' in entry)) return null;
+                              return <tr key={entry.id}><td className="px-3 py-3 font-mono font-semibold">{entry.number}</td><td className="px-3 py-3">{entry.tenant_name}</td><td className="px-3 py-3">{entry.property_name}<p className="text-xs text-slate-500">{entry.unit_code}</p></td><td className="px-3 py-3">{entry.issued_at.slice(0, 10)}</td><td className="px-3 py-3 font-semibold">{money.format(Number(entry.refund_amount))}</td><td className="px-3 py-3">{money.format(Number(entry.deduction_from_deposit))}</td><td className="px-3 py-3">{entry.payout_reference || 'Not recorded'}<p className="text-xs text-slate-500">{entry.payout_date || ''}</p></td><td className="px-3 py-3"><StatusBadge status={entry.status} /></td></tr>;
+                            })}
+                          </tbody>
+                        </table>
+                      )}
                     </div>
                   )}
                 </>
@@ -1042,38 +1172,66 @@ export default function AccountantWorkflowDesk({
             </form>
 
             <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-              <div className="border-b border-slate-200 p-4"><h3 className="font-bold">Expense register</h3></div>
-              {expenses.length === 0 ? <EmptyState>No expenses are available in your branch scope.</EmptyState> : (
-                <div className="divide-y divide-slate-100">
-                  {expenses.map((expense) => {
-                    const propertyName = properties.find((item) => item.id === expense.property_id)?.name || `Property #${expense.property_id}`;
-                    return (
-                      <article key={expense.id} className="flex flex-wrap items-center justify-between gap-4 p-4">
-                        <div className="min-w-[220px] flex-1">
-                          <div className="flex flex-wrap items-center gap-2"><strong>{expense.description}</strong><StatusBadge status={expense.status} /></div>
-                          <p className="mt-1 text-xs text-slate-500">{propertyName} · {expense.category} · Incurred {new Date(expense.effective_from).toLocaleDateString()} · Accounting period {expense.expense_period?.slice(0, 7) || expense.effective_from.slice(0, 7)} · {money.format(Number(expense.amount))}</p>
-                          <p className="mt-1 text-xs text-slate-500">{expense.receipt_available ? 'Receipt attached' : 'Receipt missing'}{expense.rejection_reason ? ` · Rejected: ${expense.rejection_reason}` : ''}{expense.payment_reference ? ` · Payment ref: ${expense.payment_reference}` : ''}</p>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          {expense.receipt_available && (
-                            <a className={secondaryButtonClass} href={`/api/accountant/workflows/property-expenses/${expense.id}/receipt/view`} target="_blank" rel="noreferrer">
-                              <Receipt size={15} /> View receipt
-                            </a>
-                          )}
-                          {expense.status === 'submitted' && expense.receipt_available && expense.submitted_by !== currentUserId && (
-                            <button className={secondaryButtonClass} disabled={working === `expense-${expense.id}`} onClick={() => void approveExpense(expense)}>Approve</button>
-                          )}
-                          {expense.status === 'approved' && (
-                            <form onSubmit={(event) => void recordExpensePayment(event, expense)} className="flex flex-wrap items-end gap-2">
-                              <Field label="Manual payment reference"><input className={`${inputClass} min-w-48`} name="payment_reference" required maxLength={100} /></Field>
-                              <button className={buttonClass} disabled={working === `expense-${expense.id}`}>Record payment</button>
-                            </form>
-                          )}
-                          {expense.requires_landlord_approval && expense.status === 'submitted' && <span className="self-center text-xs font-semibold text-amber-800">Landlord approval required</span>}
-                        </div>
-                      </article>
-                    );
-                  })}
+              <div className="border-b border-slate-200 p-4">
+                <h3 className="font-bold">Expense register</h3>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <Field label="Search description/category/reference">
+                    <input className={inputClass} value={expenseSearch} onChange={(event) => setExpenseSearch(event.target.value)} />
+                  </Field>
+                  <Field label="Property">
+                    <select className={inputClass} value={expenseProperty} onChange={(event) => setExpenseProperty(event.target.value)}>
+                      <option value="">All properties</option>
+                      {properties.map((property) => <option key={property.id} value={property.id}>{property.name}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Category">
+                    <select className={inputClass} value={expenseCategory} onChange={(event) => setExpenseCategory(event.target.value)}>
+                      <option value="">All categories</option>
+                      {Array.from(new Set(expenses.map((expense) => expense.category))).sort().map((category) => <option key={category} value={category}>{category.replaceAll('_', ' ')}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Status">
+                    <select className={inputClass} value={expenseStatus} onChange={(event) => setExpenseStatus(event.target.value)}>
+                      <option value="">All statuses</option>
+                      {Array.from(new Set(expenses.map((expense) => expense.status))).sort().map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Effective from"><input className={inputClass} type="date" value={expenseFrom} onChange={(event) => setExpenseFrom(event.target.value)} /></Field>
+                  <Field label="Effective to"><input className={inputClass} type="date" value={expenseTo} onChange={(event) => setExpenseTo(event.target.value)} /></Field>
+                  <Field label="Minimum amount"><input className={inputClass} type="number" min="0" step="0.01" value={expenseMinAmount} onChange={(event) => setExpenseMinAmount(event.target.value)} /></Field>
+                  <Field label="Maximum amount"><input className={inputClass} type="number" min="0" step="0.01" value={expenseMaxAmount} onChange={(event) => setExpenseMaxAmount(event.target.value)} /></Field>
+                </div>
+              </div>
+              {expenses.length === 0 ? <EmptyState>No expenses are available in your branch scope.</EmptyState> : filteredExpenses.length === 0 ? <EmptyState>No expenses match these filters.</EmptyState> : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[1100px] text-left text-sm">
+                    <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                      <tr><th className="px-3 py-2">Expense</th><th className="px-3 py-2">Property</th><th className="px-3 py-2">Category</th><th className="px-3 py-2">Effective date</th><th className="px-3 py-2">Accounting period</th><th className="px-3 py-2">Amount</th><th className="px-3 py-2">Status / receipt</th><th className="px-3 py-2">Actions</th></tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredExpenses.map((expense) => {
+                        const propertyName = properties.find((item) => item.id === expense.property_id)?.name || `Property #${expense.property_id}`;
+                        return (
+                          <tr key={expense.id}>
+                            <td className="px-3 py-3"><strong>{expense.description}</strong><p className="text-xs text-slate-500">#{expense.id}{expense.payment_reference ? ` · ${expense.payment_reference}` : ''}{expense.rejection_reason ? ` · Rejected: ${expense.rejection_reason}` : ''}</p></td>
+                            <td className="px-3 py-3">{propertyName}</td>
+                            <td className="px-3 py-3">{expense.category}</td>
+                            <td className="px-3 py-3">{expense.effective_from}</td>
+                            <td className="px-3 py-3">{expense.expense_period?.slice(0, 7) || expense.effective_from.slice(0, 7)}</td>
+                            <td className="px-3 py-3 font-semibold">{money.format(Number(expense.amount))}</td>
+                            <td className="px-3 py-3"><StatusBadge status={expense.status} /><p className="mt-1 text-xs text-slate-500">{expense.receipt_available ? 'Receipt attached' : 'Receipt missing'}{expense.requires_landlord_approval && expense.status === 'submitted' ? ' · Landlord approval required' : ''}</p></td>
+                            <td className="px-3 py-3">
+                              <div className="flex min-w-[240px] flex-wrap items-end gap-2">
+                                {expense.receipt_available && <a className={secondaryButtonClass} href={`/api/accountant/workflows/property-expenses/${expense.id}/receipt/view`} target="_blank" rel="noreferrer"><Receipt size={15} /> Receipt</a>}
+                                {expense.status === 'submitted' && expense.receipt_available && expense.submitted_by !== currentUserId && <button className={secondaryButtonClass} disabled={working === `expense-${expense.id}`} onClick={() => void approveExpense(expense)}>Approve</button>}
+                                {expense.status === 'approved' && <form onSubmit={(event) => void recordExpensePayment(event, expense)} className="flex items-end gap-2"><Field label="Payment reference"><input className={`${inputClass} min-w-40`} name="payment_reference" required maxLength={100} /></Field><button className={buttonClass} disabled={working === `expense-${expense.id}`}>Record payment</button></form>}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
@@ -1107,7 +1265,7 @@ export default function AccountantWorkflowDesk({
               <div className="flex items-end"><button className={buttonClass} disabled={working === 'remittance-create'}>Prepare statement</button></div>
             </form>
             <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 <Field label="Statement period">
                   <input className={inputClass} type="month" value={remittanceMonth} onChange={(event) => setRemittanceMonth(event.target.value)} />
                 </Field>
@@ -1117,6 +1275,23 @@ export default function AccountantWorkflowDesk({
                     {branchOptions.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
                   </select>
                 </Field>
+                <Field label="Landlord">
+                  <select className={inputClass} value={remittanceLandlord} onChange={(event) => setRemittanceLandlord(event.target.value)}>
+                    <option value="">All landlords</option>
+                    {landlords.map((landlord) => <option key={landlord.id} value={landlord.id}>{landlord.name}</option>)}
+                  </select>
+                </Field>
+                <Field label="Remittance status">
+                  <select className={inputClass} value={remittanceStatus} onChange={(event) => setRemittanceStatus(event.target.value)}>
+                    <option value="">All statuses</option>
+                    {Array.from(new Set(remittances.map((remittance) => remittance.status))).sort().map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}
+                  </select>
+                </Field>
+                <Field label="Search landlord, branch, reference, or statement #">
+                  <input className={inputClass} value={remittanceSearch} onChange={(event) => setRemittanceSearch(event.target.value)} />
+                </Field>
+                <Field label="Minimum net payout"><input className={inputClass} type="number" min="0" step="0.01" value={remittanceMinNet} onChange={(event) => setRemittanceMinNet(event.target.value)} /></Field>
+                <Field label="Maximum net payout"><input className={inputClass} type="number" min="0" step="0.01" value={remittanceMaxNet} onChange={(event) => setRemittanceMaxNet(event.target.value)} /></Field>
               </div>
               {filteredRemittances.length > 0 && (
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -1129,7 +1304,7 @@ export default function AccountantWorkflowDesk({
                 </div>
               )}
             </section>
-            {remittances.length === 0 ? <EmptyState>No remittance statements are available in your branch scope.</EmptyState> : filteredRemittances.length === 0 ? <EmptyState>No statements match the selected period and branch.</EmptyState> : (
+            {remittances.length === 0 ? <EmptyState>No remittance statements are available in your branch scope.</EmptyState> : filteredRemittances.length === 0 ? <EmptyState>No statements match the selected remittance filters.</EmptyState> : (
               <div className="space-y-3">
                 {filteredRemittances.map((remittance) => (
                   <article key={remittance.id} className="rounded-xl border border-slate-200 bg-white p-4">

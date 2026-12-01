@@ -174,6 +174,8 @@ def ensure_default_chart_of_accounts(agency):
         ("2200", "Tenant exit receivable", "asset", LedgerPot.LANDLORD_TRUST),
         ("2210", "Tenant move-out refunds payable", "liability", LedgerPot.DEPOSIT_TRUST),
         ("2300", "Agency tax payable", "liability", LedgerPot.AGENCY_INCOME),
+        ("2310", "Landlord MRI withholding payable", "liability", LedgerPot.LANDLORD_TRUST),
+        ("2320", "Agency output VAT payable", "liability", LedgerPot.AGENCY_INCOME),
         ("3000", "Property operating expenses", "expense", LedgerPot.LANDLORD_TRUST),
     )
     accounts = {}

@@ -3,8 +3,9 @@ import hashlib
 import logging
 from datetime import date, time, timedelta
 
+from botocore.exceptions import BotoCoreError, ClientError
 from celery import shared_task
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -29,13 +30,19 @@ from users.models import (
     Tenancy,
     UserProfile,
     UtilityConfiguration,
+    DepositRefundPayable,
+    MoveOutSettlement,
+    PropertyInspection,
+    TenantExitReceivable,
 )
+from users.object_storage import delete_private_object
 from users.roles import SUPER_ADMIN_ROLE
 from users.sms import queue_template_sms
 from users.water_readings import caretaker_water_readings_open_date
 
 
 PROPERTY_OFFICER_ROLE = "Property Officer / Agent"
+MOVE_OUT_INSPECTION_EVIDENCE_RETENTION_YEARS = 7
 logger = logging.getLogger(__name__)
 
 
@@ -491,4 +498,135 @@ def run_monthly_remittance_generation():
             result["generated"].append(
                 {"agency_id": agency.pk, "batch_id": batch.pk, "status": batch.status}
             )
+    return result
+
+
+def _retention_cutoff_datetime(
+    current_time,
+    years=MOVE_OUT_INSPECTION_EVIDENCE_RETENTION_YEARS,
+):
+    cutoff_year = current_time.year - years
+    try:
+        return current_time.replace(year=cutoff_year)
+    except ValueError:
+        return current_time.replace(year=cutoff_year, day=28)
+
+
+def _move_out_evidence_hold_reason(inspection):
+    notice = inspection.move_out_notice
+    if notice is None:
+        return "missing_move_out_notice"
+    tenancy = notice.tenancy
+    if tenancy.status != Tenancy.STATUS_ENDED:
+        return "tenancy_not_ended"
+    settlement = MoveOutSettlement.objects.filter(
+        tenancy=tenancy,
+        notice=notice,
+    ).first()
+    if settlement is None or settlement.status != MoveOutSettlement.STATUS_PAID:
+        return "settlement_not_paid"
+    if settlement.shortfall_amount > 0:
+        receivable = TenantExitReceivable.objects.filter(
+            settlement=settlement,
+        ).first()
+        if receivable is None or receivable.amount_collected < receivable.amount:
+            return "exit_shortfall_unresolved"
+    if settlement.refund_amount > 0 and not DepositRefundPayable.objects.filter(
+        settlement=settlement,
+        status="paid",
+    ).exists():
+        return "deposit_refund_unresolved"
+    return None
+
+
+@shared_task(name="users.tasks.purge_expired_move_out_inspection_evidence")
+def purge_expired_move_out_inspection_evidence():
+    cutoff_at = _retention_cutoff_datetime(
+        timezone.localtime(timezone.now()),
+        MOVE_OUT_INSPECTION_EVIDENCE_RETENTION_YEARS,
+    )
+    result = {
+        "purged_inspections": 0,
+        "deleted_objects": 0,
+        "held_inspections": 0,
+        "failed_inspections": 0,
+    }
+    inspections = (
+        PropertyInspection.objects.filter(
+            status=PropertyInspection.STATUS_COMPLETED,
+            completed_at__lte=cutoff_at,
+        )
+        .filter(
+            Q(inspection_type__iexact="move_out")
+            | Q(inspection_type__iexact="exit")
+        )
+        .exclude(photos=[])
+        .select_related("move_out_notice__tenancy", "property__branch")
+        .order_by("completed_at", "pk")
+    )
+    for candidate in inspections.iterator(chunk_size=100):
+        with transaction.atomic():
+            inspection = (
+                PropertyInspection.objects.select_for_update(of=("self",))
+                .select_related("move_out_notice__tenancy", "property__branch")
+                .get(pk=candidate.pk)
+            )
+            if _move_out_evidence_hold_reason(inspection):
+                result["held_inspections"] += 1
+                continue
+            if not isinstance(inspection.photos, list):
+                logger.error(
+                    "Move-out evidence retention skipped malformed photos for inspection %s.",
+                    inspection.pk,
+                )
+                result["failed_inspections"] += 1
+                continue
+
+            prefix = f"inspections/move-out/{inspection.pk}/"
+            storage_keys = []
+            unsafe_key = False
+            for photo in inspection.photos:
+                if not isinstance(photo, dict) or not photo.get("storage_key"):
+                    continue
+                key = photo["storage_key"]
+                if not isinstance(key, str) or not key.startswith(prefix):
+                    unsafe_key = True
+                    break
+                storage_keys.append(key)
+            if unsafe_key:
+                logger.error(
+                    "Move-out evidence retention skipped an unexpected storage key for inspection %s.",
+                    inspection.pk,
+                )
+                result["failed_inspections"] += 1
+                continue
+
+            try:
+                for key in storage_keys:
+                    delete_private_object(key)
+            except (BotoCoreError, ClientError, ImproperlyConfigured, OSError, ValueError):
+                logger.exception(
+                    "Could not purge expired move-out evidence for inspection %s.",
+                    inspection.pk,
+                )
+                result["failed_inspections"] += 1
+                continue
+
+            photo_count = len(inspection.photos)
+            inspection.photos = []
+            inspection.save(update_fields=["photos", "updated_at"])
+            record_audit_event(
+                None,
+                "move_out_inspection.evidence_purged",
+                "PropertyInspection",
+                new_values={
+                    "inspection_id": inspection.pk,
+                    "photo_count": photo_count,
+                    "completed_at": inspection.completed_at.isoformat(),
+                    "agency_id": inspection.property.branch.agency_id,
+                },
+                agency=inspection.property.branch.agency,
+            )
+            result["purged_inspections"] += 1
+            result["deleted_objects"] += len(storage_keys)
     return result

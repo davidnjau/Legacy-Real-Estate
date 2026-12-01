@@ -809,6 +809,12 @@ class TaxFiling(models.Model):
         (STATUS_READY, "Ready to file"),
         (STATUS_FILED, "Filed"),
     )
+    PAYMENT_STATUS_UNPAID = "unpaid"
+    PAYMENT_STATUS_PAID = "paid"
+    PAYMENT_STATUS_CHOICES = (
+        (PAYMENT_STATUS_UNPAID, "Unpaid"),
+        (PAYMENT_STATUS_PAID, "Paid"),
+    )
 
     agency = models.ForeignKey(Agency, on_delete=models.PROTECT, related_name="tax_filings")
     tax_type = models.CharField(max_length=20, choices=TAX_CHOICES)
@@ -828,6 +834,37 @@ class TaxFiling(models.Model):
         null=True,
     )
     filed_at = models.DateTimeField(blank=True, null=True)
+    payment_status = models.CharField(
+        max_length=12,
+        choices=PAYMENT_STATUS_CHOICES,
+        default=PAYMENT_STATUS_UNPAID,
+    )
+    payment_prn = models.CharField(max_length=100, blank=True)
+    payment_amount = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
+    payment_date = models.DateField(blank=True, null=True)
+    payment_source_account = models.ForeignKey(
+        ChartOfAccount,
+        on_delete=models.PROTECT,
+        related_name="tax_filing_payments",
+        blank=True,
+        null=True,
+    )
+    payment_evidence_storage_key = models.CharField(max_length=500, blank=True)
+    payment_recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recorded_tax_filing_payments",
+        blank=True,
+        null=True,
+    )
+    payment_recorded_at = models.DateTimeField(blank=True, null=True)
+    payment_journal = models.OneToOneField(
+        JournalEntry,
+        on_delete=models.PROTECT,
+        related_name="tax_filing_payment",
+        blank=True,
+        null=True,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -841,6 +878,11 @@ class TaxFiling(models.Model):
                 condition=models.Q(taxable_amount__gte=0) & models.Q(tax_amount__gte=0),
                 name="users_tax_filing_amounts_nonnegative",
             ),
+            models.UniqueConstraint(
+                fields=["agency", "payment_prn"],
+                condition=models.Q(payment_status="paid", payment_prn__gt=""),
+                name="users_paid_tax_payment_prn_unique",
+            ),
         ]
 
     def clean(self):
@@ -851,6 +893,21 @@ class TaxFiling(models.Model):
             self.filed_by_id is None or self.filed_at is None or not self.receipt_reference.strip()
         ):
             raise ValidationError({"receipt_reference": "Filed returns require filing evidence and reference."})
+        if self.payment_status == self.PAYMENT_STATUS_PAID and (
+            self.status != self.STATUS_FILED
+            or not self.payment_prn.strip()
+            or self.payment_amount is None
+            or self.payment_amount != self.tax_amount
+            or self.payment_date is None
+            or self.payment_source_account_id is None
+            or not self.payment_evidence_storage_key
+            or self.payment_recorded_by_id is None
+            or self.payment_recorded_at is None
+            or self.payment_journal_id is None
+        ):
+            raise ValidationError(
+                {"payment_status": "Paid filings require filed-return details and complete payment evidence."}
+            )
 
 
 class PayrollRun(models.Model):
@@ -4401,6 +4458,7 @@ class Tenant(models.Model):
         blank=True,
         null=True,
     )
+    portal_access_ended_at = models.DateTimeField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

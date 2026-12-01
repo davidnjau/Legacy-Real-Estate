@@ -19,6 +19,7 @@ from users.models import (
     AuditLog,
     Branch,
     ChartOfAccount,
+    DepositAccount,
     Invoice,
     LandlordRemittance,
     LedgerPot,
@@ -536,8 +537,78 @@ def director_overview(request):
     )
 
 
-def _director_property_profile(property_obj):
+def _director_property_profile(property_obj, effective_date=None):
+    effective_date = effective_date or timezone.localdate()
+    agreement = None
+    effective_terms = {}
+    if property_obj.landlord_id:
+        active_agreements = [
+            item
+            for item in property_obj.landlord.management_agreements.all()
+            if item.property_id in (None, property_obj.pk)
+            and item.effective_from <= effective_date
+            and (item.effective_to is None or item.effective_to >= effective_date)
+        ]
+        agreement = max(
+            active_agreements,
+            key=lambda item: (
+                item.property_id == property_obj.pk,
+                item.effective_from,
+                item.pk,
+            ),
+            default=None,
+        )
+        if agreement:
+            effective_terms = agreement.terms if isinstance(agreement.terms, dict) else {}
+            approved_versions = [
+                version
+                for version in agreement.term_versions.all()
+                if version.status == "approved"
+                and version.effective_from <= effective_date
+                and (version.effective_to is None or version.effective_to >= effective_date)
+            ]
+            version = max(
+                approved_versions,
+                key=lambda item: (item.effective_from, item.version),
+                default=None,
+            )
+            if version and isinstance(version.terms, dict):
+                effective_terms = {**effective_terms, **version.terms}
+
+    tax_classification = effective_terms.get(
+        "property_classification",
+        property_obj.tax_classification,
+    )
+    agreement_payload = None
+    if agreement:
+        agreement_payload = {
+            "effective_from": agreement.effective_from.isoformat(),
+            "effective_to": (
+                agreement.effective_to.isoformat() if agreement.effective_to else None
+            ),
+            "commission_model": effective_terms.get(
+                "commission_model",
+                agreement.commission_model,
+            ),
+            "commission_rate": (
+                str(effective_terms.get("commission_rate", agreement.commission_rate))
+                if effective_terms.get("commission_rate", agreement.commission_rate) is not None
+                else None
+            ),
+            "fixed_fee": (
+                str(effective_terms.get("fixed_fee", agreement.fixed_fee))
+                if effective_terms.get("fixed_fee", agreement.fixed_fee) is not None
+                else None
+            ),
+            "payout_day": agreement.payout_day,
+            "mri_enabled": bool(
+                effective_terms.get("mri_enabled", agreement.mri_enabled)
+            ),
+            "mri_mode": effective_terms.get("mri_mode"),
+        }
     return {
+        "tax_classification": tax_classification,
+        "agreement": agreement_payload,
         "rent_due_day": property_obj.rent_due_day,
         "billing_mode": property_obj.billing_mode,
         "default_unit_type": property_obj.default_unit_type,
@@ -618,7 +689,7 @@ def director_properties(request):
             ),
         )
         .prefetch_related(
-            "landlord__management_agreements",
+            "landlord__management_agreements__term_versions",
             "unit_types__utilities",
             "caretaker_assignments__caretaker__profile",
         )
@@ -626,19 +697,8 @@ def director_properties(request):
     )
     rows = []
     for item in properties:
-        agreements = []
-        if item.landlord_id:
-            agreements = [
-                agreement
-                for agreement in item.landlord.management_agreements.all()
-                if agreement.effective_from <= today
-                and (agreement.effective_to is None or agreement.effective_to >= today)
-            ]
-        agreement = max(
-            agreements,
-            key=lambda row: (row.effective_from, row.pk),
-            default=None,
-        )
+        profile = _director_property_profile(item, today)
+        agreement = profile["agreement"]
         rows.append(
             {
                 "id": item.pk,
@@ -666,17 +726,9 @@ def director_properties(request):
                     if item.unit_count
                     else 0
                 ),
-                "commission_model": agreement.commission_model if agreement else None,
-                "commission_rate": (
-                    str(agreement.commission_rate)
-                    if agreement and agreement.commission_rate is not None
-                    else None
-                ),
-                "agreement_expiry": (
-                    agreement.effective_to.isoformat()
-                    if agreement and agreement.effective_to
-                    else None
-                ),
+                "commission_model": agreement["commission_model"] if agreement else None,
+                "commission_rate": agreement["commission_rate"] if agreement else None,
+                "agreement_expiry": agreement["effective_to"] if agreement else None,
                 "units": [
                     {
                         "id": unit.pk,
@@ -686,7 +738,7 @@ def director_properties(request):
                     }
                     for unit in item.units.order_by("code", "id")
                 ],
-                **_director_property_profile(item),
+                **profile,
             }
         )
     return JsonResponse(
@@ -713,6 +765,7 @@ def director_property_detail(request, property_id):
         Property.objects.filter(pk=property_id, branch__in=branches)
         .select_related("branch", "landlord")
         .prefetch_related(
+            "landlord__management_agreements__term_versions",
             "unit_types__utilities",
             "caretaker_assignments__caretaker__profile",
         )
@@ -891,7 +944,7 @@ def director_property_detail(request, property_id):
                     if property_obj.landlord_id
                     else None
                 ),
-                **_director_property_profile(property_obj),
+                **_director_property_profile(property_obj, start),
             },
             "summary": {
                 "invoice_count": summary["invoice_count"],
@@ -930,7 +983,11 @@ def _remittance_payload(remittance):
         "tax_amount": str(remittance.tax_amount) if remittance.tax_amount is not None else None,
         "net_payout": str(remittance.net_payout),
         "status": remittance.status,
-        "prepared_by": remittance.prepared_by.get_full_name() or remittance.prepared_by.get_username(),
+        "prepared_by": (
+            remittance.prepared_by.get_full_name() or remittance.prepared_by.get_username()
+            if remittance.prepared_by_id
+            else None
+        ),
         "prepared_by_id": remittance.prepared_by_id,
         "reviewed_by": (
             remittance.reviewed_by.get_full_name() or remittance.reviewed_by.get_username()
@@ -1009,6 +1066,12 @@ def director_financials(request):
             (row["debits"] or Decimal("0.00"))
             - (row["credits"] or Decimal("0.00"))
         )
+    deposit_liability_balance = (
+        DepositAccount.objects.filter(
+            tenancy__unit__property__branch__agency=membership.agency,
+        ).aggregate(total=Sum("balance"))["total"]
+        or Decimal("0.00")
+    )
 
     expense_totals = JournalLine.objects.filter(
         entry__agency=membership.agency,
@@ -1050,6 +1113,13 @@ def director_financials(request):
             period_end__gte=start,
         ).order_by("due_date", "tax_type", "id")
     )
+    tax_totals = {
+        TaxFiling.TAX_VAT: Decimal("0.00"),
+        TaxFiling.TAX_MRI_WITHHELD: Decimal("0.00"),
+        TaxFiling.TAX_MRI_SELF_FILED: Decimal("0.00"),
+    }
+    for filing in tax_filings:
+        tax_totals[filing.tax_type] += filing.tax_amount
     return JsonResponse(
         {
             "agency": {"id": membership.agency_id, "name": membership.agency.name},
@@ -1061,6 +1131,9 @@ def director_financials(request):
                 "agency_commission_revenue": str(commission_revenue),
                 "agency_operating_expenses": str(agency_operating_expenses),
                 "agency_net_operating_profit": str(agency_net_operating_profit),
+                "vat_due": str(tax_totals[TaxFiling.TAX_VAT]),
+                "mri_withheld": str(tax_totals[TaxFiling.TAX_MRI_WITHHELD]),
+                "mri_self_filed": str(tax_totals[TaxFiling.TAX_MRI_SELF_FILED]),
                 "move_in_invoiced": str(invoice_summary["move_in_invoiced"]),
                 "move_in_collected": str(move_in_collected),
                 "move_out_refund_issued": str(move_out_refund_issued),
@@ -1082,6 +1155,7 @@ def director_financials(request):
                 "agency_income": str(cash_balances[LedgerPot.AGENCY_INCOME]),
                 "landlord_trust": str(cash_balances[LedgerPot.LANDLORD_TRUST]),
                 "deposit_trust": str(cash_balances[LedgerPot.DEPOSIT_TRUST]),
+                "tenant_deposit_liability": str(deposit_liability_balance),
                 "scope": "agency",
             },
             "profit_scope": "agency" if profit_is_agency_wide else "branch",
