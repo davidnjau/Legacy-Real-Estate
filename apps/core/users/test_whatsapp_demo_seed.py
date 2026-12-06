@@ -12,6 +12,7 @@ from django.db.models import F
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
+from users.demo_accounts import SEEDED_PORTAL_USERNAMES
 from users.management.commands.seed_whatsapp_demo import (
     LANDLORD_NAIROBI_PHONE_ENV,
     PHONE_ENV,
@@ -95,6 +96,14 @@ class WhatsAppDemoSeedTests(TestCase):
                 )
             director = get_user_model().objects.get(
                 username="demo-director@legacyhomes.live"
+            )
+            self.assertEqual(
+                set(
+                    get_user_model()
+                    .objects.filter(username__in=SEEDED_PORTAL_USERNAMES)
+                    .values_list("username", flat=True)
+                ),
+                set(SEEDED_PORTAL_USERNAMES),
             )
             self.assertTrue(director.has_usable_password())
             self.assertTrue(director.check_password(demo_password))
@@ -512,3 +521,56 @@ class WhatsAppDemoSeedResetTests(TransactionTestCase):
             ).count(),
             12,
         )
+
+
+class DemoPortalPasswordResetTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        for username in SEEDED_PORTAL_USERNAMES:
+            user_model.objects.create_user(username=username, password="old-password")
+        self.unrelated_user = user_model.objects.create_user(
+            username="unrelated@legacyhomes.live",
+            password="unchanged-password",
+        )
+
+    def test_reset_updates_all_and_only_seeded_demo_accounts(self):
+        new_password = "new-shared-demo-password"
+        with patch("sys.stdin", StringIO(new_password)):
+            call_command(
+                "reset_demo_portal_password",
+                password_stdin=True,
+                stdout=StringIO(),
+            )
+
+        user_model = get_user_model()
+        for username in SEEDED_PORTAL_USERNAMES:
+            self.assertTrue(
+                user_model.objects.get(username=username).check_password(new_password)
+            )
+        self.unrelated_user.refresh_from_db()
+        self.assertTrue(self.unrelated_user.check_password("unchanged-password"))
+
+    def test_reset_rejects_missing_seed_account_without_partial_changes(self):
+        missing_username = SEEDED_PORTAL_USERNAMES[-1]
+        get_user_model().objects.filter(username=missing_username).delete()
+
+        with (
+            patch("sys.stdin", StringIO("new-shared-demo-password")),
+            self.assertRaisesRegex(
+                CommandError, "expected seeded accounts are missing"
+            ),
+        ):
+            call_command("reset_demo_portal_password", password_stdin=True)
+
+        first_user = get_user_model().objects.get(username=SEEDED_PORTAL_USERNAMES[0])
+        self.assertTrue(first_user.check_password("old-password"))
+
+    def test_reset_requires_non_empty_password_stdin(self):
+        with self.assertRaisesRegex(CommandError, "Use --password-stdin"):
+            call_command("reset_demo_portal_password")
+
+        with (
+            patch("sys.stdin", StringIO("")),
+            self.assertRaisesRegex(CommandError, "cannot be empty"),
+        ):
+            call_command("reset_demo_portal_password", password_stdin=True)

@@ -350,6 +350,14 @@ The GitHub Actions `staging` environment must also have `STAGING_HOST`,
 These are SSH deployment secrets; the application and RabbitMQ runtime
 credentials remain on the VPS.
 
+To reset the shared password for the seeded staging portal accounts without
+rerunning the data seed, set `STAGING_SEED_PORTAL_PASSWORD` in the GitHub
+Actions `staging` environment, deploy the management command, then run the
+**Reset staging demo portal password** workflow from the Actions tab. Confirm
+the workflow dispatch to apply the secret to the seeded director, staff,
+caretaker, landlord, and tenant accounts. The password is passed over stdin;
+the workflow does not print it or modify application data.
+
 Staging includes a self-hosted Uptime Kuma instance at
 `https://status.staging.legacyhomes.live` by default. Point that hostname to
 the staging VPS (or set `UPTIME_KUMA_DOMAIN` in its `.env`), then add the
