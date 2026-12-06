@@ -7,13 +7,15 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connections
 from django.db.models import F
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
 from users.management.commands.seed_whatsapp_demo import (
     LANDLORD_NAIROBI_PHONE_ENV,
     PHONE_ENV,
+    RESET_CONFIRMATION,
 )
 from users.models import (
     AccountingPeriodLock,
@@ -88,6 +90,7 @@ class WhatsAppDemoSeedTests(TestCase):
                 call_command(
                     "seed_whatsapp_demo",
                     portal_password_stdin=True,
+                    as_of="2026-11-30",
                     stdout=output,
                 )
             director = get_user_model().objects.get(
@@ -324,7 +327,11 @@ class WhatsAppDemoSeedTests(TestCase):
                     unit__property__branch__agency=agency,
                 ).count(),
             )
-            call_command("seed_whatsapp_demo", stdout=StringIO())
+            call_command(
+                "seed_whatsapp_demo",
+                as_of="2026-11-30",
+                stdout=StringIO(),
+            )
             repeated_counts = (
                 Property.objects.filter(branch__agency=agency).count(),
                 Unit.objects.filter(property__branch__agency=agency).count(),
@@ -407,3 +414,101 @@ class WhatsAppDemoSeedTests(TestCase):
                 call_command("seed_whatsapp_demo", stdout=StringIO())
 
         self.assertEqual(Property.objects.count(), before)
+
+    def test_reset_requires_runtime_opt_in_and_confirmation_before_deleting(self):
+        agency = Agency.objects.create(name="Existing data", slug="existing-data")
+        command_options = {
+            "reset_database": True,
+            "confirm_reset": RESET_CONFIRMATION,
+            "confirm_database": str(connections["default"].settings_dict["NAME"]),
+            "as_of": "2026-11-30",
+        }
+
+        with patch.dict(os.environ, {"DEMO_DATABASE_RESET_ENABLED": "0"}):
+            with self.assertRaisesRegex(CommandError, "Database reset is disabled"):
+                call_command("seed_whatsapp_demo", **command_options)
+        self.assertTrue(Agency.objects.filter(pk=agency.pk).exists())
+
+        with patch.dict(os.environ, {"DEMO_DATABASE_RESET_ENABLED": "1"}):
+            with self.assertRaisesRegex(CommandError, "requires --confirm-reset"):
+                call_command(
+                    "seed_whatsapp_demo",
+                    **{**command_options, "confirm_reset": "wrong"},
+                )
+        self.assertTrue(Agency.objects.filter(pk=agency.pk).exists())
+
+        with patch.dict(os.environ, {"DEMO_DATABASE_RESET_ENABLED": "1"}):
+            with self.assertRaisesRegex(CommandError, "connected database name"):
+                call_command(
+                    "seed_whatsapp_demo",
+                    **{**command_options, "confirm_database": "wrong-database"},
+                )
+        self.assertTrue(Agency.objects.filter(pk=agency.pk).exists())
+
+    def test_reset_rejects_non_iso_date_before_deleting(self):
+        agency = Agency.objects.create(name="Existing data", slug="existing-data")
+        with (
+            patch.dict(os.environ, {"DEMO_DATABASE_RESET_ENABLED": "1"}),
+            self.assertRaisesRegex(CommandError, "--as-of must be a valid YYYY-MM-DD"),
+        ):
+            call_command(
+                "seed_whatsapp_demo",
+                reset_database=True,
+                confirm_reset=RESET_CONFIRMATION,
+                as_of="not-a-date",
+            )
+        self.assertTrue(Agency.objects.filter(pk=agency.pk).exists())
+
+
+class WhatsAppDemoSeedResetTests(TransactionTestCase):
+    phones = WhatsAppDemoSeedTests.phones
+    landlord_nairobi_phone = WhatsAppDemoSeedTests.landlord_nairobi_phone
+
+    @override_settings(
+        DEBUG=True,
+        AUTH_SMS_BACKEND="users.sms.ConsoleSMSBackend",
+    )
+    def test_confirmed_reset_replaces_database_with_fixed_date_demo_seed(self):
+        Agency.objects.create(name="Old staging data", slug="old-staging-data")
+        environment = {
+            **{
+                PHONE_ENV[slot]: phone
+                for slot, phone in self.phones.items()
+            },
+            LANDLORD_NAIROBI_PHONE_ENV: self.landlord_nairobi_phone,
+            "DEMO_DATABASE_RESET_ENABLED": "1",
+        }
+
+        with patch.dict(os.environ, environment):
+            call_command(
+                "seed_whatsapp_demo",
+                reset_database=True,
+                confirm_reset=RESET_CONFIRMATION,
+                confirm_database=str(connections["default"].settings_dict["NAME"]),
+                as_of="2026-11-30",
+                portal_password="test-password",
+                stdout=StringIO(),
+            )
+
+        self.assertFalse(Agency.objects.filter(slug="old-staging-data").exists())
+        agency = Agency.objects.get(slug="legacy-real-estate")
+        self.assertEqual(
+            Property.objects.filter(branch__agency=agency).count(),
+            3,
+        )
+        self.assertEqual(
+            Invoice.objects.filter(
+                branch__agency=agency,
+                period_start=date(2026, 11, 1),
+                status=Invoice.STATUS_ISSUED,
+            ).count(),
+            12,
+        )
+        self.assertEqual(
+            Invoice.objects.filter(
+                branch__agency=agency,
+                period_start=date(2026, 12, 1),
+                status=Invoice.STATUS_DRAFT,
+            ).count(),
+            12,
+        )

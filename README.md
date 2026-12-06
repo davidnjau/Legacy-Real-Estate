@@ -125,8 +125,33 @@ docker compose --env-file .env -p legacy-demo \
 
 Set the four `WHATSAPP_DEMO_*_PHONE_*` variables,
 `DEMO_LANDLORD_NAIROBI_PHONE`, and optional `LOCAL_DEMO_PASSWORD` in the ignored
-repository-root `.env` file. The seed uses the current month for paid operations
-and leaves next-month invoices as drafts.
+repository-root `.env` file. The seed uses the current month by default; pass
+`--as-of YYYY-MM-DD` to reproduce a fixed snapshot. For example,
+`--as-of 2026-11-30` creates November issued/paid invoices and December draft
+invoices.
+
+The seed command can also reset the connected database before rebuilding the
+demo. This deletes **all rows in that database**, not only seed-created rows.
+Back up and verify the target first, stop web and background workers so they
+cannot write during reset, and use this only for a demo-only database. Reset
+requires both the one-command runtime opt-in and exact confirmation:
+
+```bash
+docker compose --env-file .env -p legacy-demo \
+  -f tools/local/docker-compose.yml run --rm -T \
+  -e DEMO_DATABASE_RESET_ENABLED=1 core \
+  python manage.py seed_whatsapp_demo \
+  --reset-database \
+  --confirm-reset RESET-LEGACY-REAL-ESTATE-DEMO \
+  --confirm-database legacy_core \
+  --as-of 2026-11-30
+```
+
+`--confirm-database` must match the connected database name; change
+`legacy_core` in the example if the configured target has a different name.
+The reset and seed run in one database transaction. If the seed fails, the
+database reset rolls back. Use the same code, date, and seed configuration for
+local and staging; a code push alone does not synchronize their databases.
 Open the isolated website at `http://localhost:3002`; the API health endpoint
 is `http://localhost:8001/api/v1/health`. Keep the console SMS backend enabled
 for this dataset; it logs deliveries locally instead of contacting phone

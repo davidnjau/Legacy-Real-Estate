@@ -3,14 +3,15 @@
 import hashlib
 import os
 import sys
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.conf import settings
+from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connections, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -78,6 +79,7 @@ PHONE_ENV = {
     "tenant_2": "WHATSAPP_DEMO_TENANT_PHONE_2",
 }
 LANDLORD_NAIROBI_PHONE_ENV = "DEMO_LANDLORD_NAIROBI_PHONE"
+RESET_CONFIRMATION = "RESET-LEGACY-REAL-ESTATE-DEMO"
 PHONE_ACCOUNT = {
     "caretaker_1": "demo-caretaker@legacyhomes.live",
     "caretaker_2": "demo-caretaker-nakuru@legacyhomes.live",
@@ -310,6 +312,25 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
+            "--as-of",
+            help="Build the demo period as of YYYY-MM-DD (defaults to today).",
+        )
+        parser.add_argument(
+            "--reset-database",
+            action="store_true",
+            help="Delete every row in the connected database before seeding.",
+        )
+        parser.add_argument(
+            "--confirm-reset",
+            default="",
+            help=f"Required with --reset-database; must exactly equal {RESET_CONFIRMATION}.",
+        )
+        parser.add_argument(
+            "--confirm-database",
+            default="",
+            help="Required with --reset-database; must match the connected database name.",
+        )
+        parser.add_argument(
             "--portal-password",
             default=os.environ.get("LOCAL_DEMO_PASSWORD", ""),
             help="Set a shared password for demo portal users; otherwise new users "
@@ -322,6 +343,37 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if options["as_of"]:
+            try:
+                as_of = date.fromisoformat(options["as_of"])
+            except ValueError as exc:
+                raise CommandError("--as-of must be a valid YYYY-MM-DD date.") from exc
+            if as_of.isoformat() != options["as_of"]:
+                raise CommandError("--as-of must use the YYYY-MM-DD format.")
+        else:
+            as_of = timezone.localdate()
+
+        if options["reset_database"]:
+            if os.environ.get("DEMO_DATABASE_RESET_ENABLED") != "1":
+                raise CommandError(
+                    "Database reset is disabled. Set DEMO_DATABASE_RESET_ENABLED=1 "
+                    "for this command invocation only after verifying the target database."
+                )
+            if options["confirm_reset"] != RESET_CONFIRMATION:
+                raise CommandError(
+                    f"Database reset requires --confirm-reset {RESET_CONFIRMATION}."
+                )
+            if options["confirm_database"] != str(
+                connections["default"].settings_dict["NAME"]
+            ):
+                raise CommandError(
+                    "--confirm-database must exactly match the connected database name."
+                )
+        elif options["confirm_reset"] or options["confirm_database"]:
+            raise CommandError(
+                "--confirm-reset and --confirm-database can only be used with --reset-database."
+            )
+
         if options["portal_password_stdin"]:
             options["portal_password"] = sys.stdin.read()
             if not options["portal_password"]:
@@ -333,10 +385,23 @@ class Command(BaseCommand):
             **phones,
             "landlord_nairobi": landlord_nairobi_phone,
         }
-        period_start, period_end = _current_month_period(timezone.localdate())
+        period_start, period_end = _current_month_period(as_of)
         next_period_start = period_end + timedelta(days=1)
         try:
             with transaction.atomic():
+                if options["reset_database"]:
+                    self.stdout.write(
+                        self.style.WARNING(
+                            "Resetting every table in the connected database before seeding."
+                        )
+                    )
+                    call_command(
+                        "flush",
+                        database="default",
+                        interactive=False,
+                        stdout=self.stdout,
+                        stderr=self.stderr,
+                    )
                 self._release_legacy_phone_conflicts(configured_phones)
                 agency = self._agency()
                 branches = {
@@ -388,6 +453,7 @@ class Command(BaseCommand):
                     units["F105"],
                     unit_types[("flats", "2 Bedroom 45k")],
                     set(phones.values()),
+                    as_of,
                 )
                 self._maintenance_tickets(
                     properties,
@@ -1678,14 +1744,13 @@ class Command(BaseCommand):
                 reason="Staging demo: planned relocation.",
             )
 
-    def _booked_unit(self, unit, unit_type, reserved_phones):
+    def _booked_unit(self, unit, unit_type, reserved_phones, as_of):
         existing = MoveInSettlement.objects.filter(
             unit=unit,
             status__in=MoveInSettlement.OPEN_STATUSES,
         ).first()
         if existing:
             return
-        today = timezone.localdate()
         property_spec = next(
             spec for spec in PROPERTIES.values()
             if spec["name"] == unit.property.name
@@ -1737,7 +1802,7 @@ class Command(BaseCommand):
             ],
             total_required=required,
             outstanding_balance=required,
-            expected_move_in_date=today + timedelta(days=14),
+            expected_move_in_date=as_of + timedelta(days=14),
             status=MoveInSettlement.STATUS_RESERVED,
             booked_at=timezone.now(),
         )
@@ -1786,7 +1851,7 @@ class Command(BaseCommand):
                 period_start + timedelta(days=20),
             ),
         )
-        for property_key, unit_code, tenant_key, title, resolution, category, cost, date in expense_specs:
+        for property_key, unit_code, tenant_key, title, resolution, category, cost, expense_date in expense_specs:
             caretaker = (
                 actors["caretaker_1"]
                 if property_key in {"court", "flats"}
@@ -1822,7 +1887,7 @@ class Command(BaseCommand):
                 description=f"Maintenance: {title.removeprefix('Demo: ')}",
                 category="Maintenance",
                 amount=cost,
-                effective_date=date,
+                effective_date=expense_date,
                 paid_by=actors["director"],
                 approved_by=actors["accountant"],
                 submitted_by=caretaker,

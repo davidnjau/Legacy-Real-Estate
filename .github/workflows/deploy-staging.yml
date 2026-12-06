@@ -221,4 +221,11 @@ jobs:
             echo "Unauthenticated Director portal should redirect to the website login; got HTTP $director_portal_status." >&2
             exit 1
           fi
+          director_branches_status=$(curl --silent --show-error --output /dev/null \
+            --write-out '%{http_code}' \
+            https://staging.legacyhomes.live/admin/branches)
+          if [ "$director_branches_status" != "307" ]; then
+            echo "Unauthenticated Director Branches page should redirect to the website login; got HTTP $director_branches_status." >&2
+            exit 1
+          fi
           REMOTE
